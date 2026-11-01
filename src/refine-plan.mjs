@@ -560,6 +560,19 @@ export function auditRun(runDir, { cwd = root, rounds = readRounds(runDir, cwd),
   return [...new Set(problems)]
 }
 
+// The record directory of a newer run whose report is already in place, or
+// null. A run that stalls for hours can finish after a later run of the same
+// spec was approved and committed; its stale report must not replace that one.
+export function newerReportRun(runDir, meta, cwd = root) {
+  const reportFile = join(cwd, meta.spec, REPORT_FILE)
+  if (!existsSync(reportFile)) return null
+  const recorded = /各轮原文在本地 `([^`]+)`/u.exec(readFileSync(reportFile, 'utf8'))?.[1]
+  if (!recorded) return null
+  const otherDir = resolve(cwd, recorded)
+  if (otherDir === resolve(runDir) || !existsSync(join(otherDir, 'meta.json'))) return null
+  return new Date(readMeta(otherDir).startedAt) > new Date(meta.startedAt) ? recorded : null
+}
+
 // Writes <spec>/refine-report.md from the records (`--finish`): the final check,
 // the rounds, the body the editor wrote to report-body.md, every 需人工决定
 // item, the unresolved issues and the full diff. `approved` needs both the
@@ -569,6 +582,8 @@ export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems 
   const rounds = readRounds(runDir, cwd)
   if (rounds.length === 0) throw new Error(`${repoPath(runDir, cwd)} 里还没有任何一轮评审记录（round-1-review.md）`)
   const problems = [...new Set([...extraProblems, ...auditRun(runDir, { cwd, rounds })])]
+  const newer = newerReportRun(runDir, meta, cwd)
+  if (newer) problems.push(`refine-report.md 已由更晚开始的运行（${newer}）生成，这次的记录已过期，没有覆盖报告`)
   const last = rounds.at(-1)
   const reviewed = outcomeOf(rounds, meta.maxRounds)
   const approved = last.verdict === 'APPROVED' && problems.length === 0
@@ -594,7 +609,7 @@ export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems 
     reviewed: approved ? { documents: documentHashes(meta.documents, cwd), decisions: decisionCount(decisions), accepted: acceptDecisions } : null,
   })
   const reportFile = `${meta.spec}/${REPORT_FILE}`
-  writeFileSync(join(cwd, reportFile), report)
+  if (!newer) writeFileSync(join(cwd, reportFile), report)
   return { approved, verdict: last.verdict, outcome, problems, decisions, reportFile, rounds }
 }
 

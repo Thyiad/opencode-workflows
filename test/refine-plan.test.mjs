@@ -398,6 +398,33 @@ test('--finish alone (the interactive entry) checks the scope since --start, ign
   }
 })
 
+// OPOC M04: a run stalled for 17 hours, finished after a later run had been
+// approved and committed, and replaced that report with its stale failure.
+test('a stalled run that finishes late does not overwrite the report of a newer run', () => {
+  const { dir, runDir: stale, round } = startedRepo()
+  try {
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n')
+    const newer = startRun({ spec: 'specs/35-foo', documents: ['specs/35-foo/plan.md'], title: 'M99：示例', models: MODELS,
+      maxRounds: 2, cwd: dir, now: new Date('2026-10-05T01:30:00Z') })
+    checkRound(newer, dir)
+    writeFileSync(join(newer, 'round-1-review.md'), 'APPROVED\n')
+    const approved = finishRun(newer, { cwd: dir })
+    assert.equal(approved.approved, true)
+    const reportFile = join(dir, approved.reportFile)
+    const newerReport = readFileSync(reportFile, 'utf8')
+
+    const late = finishRun(stale, { cwd: dir })
+    assert.equal(late.approved, false)
+    assert.match(late.problems.join('\n'), /refine-report\.md 已由更晚开始的运行（\.plan-refine-logs\/35-foo-[^）]+）生成/u)
+    assert.equal(readFileSync(reportFile, 'utf8'), newerReport, 'the newer report stays in place')
+
+    // The run that wrote the report may regenerate it.
+    assert.deepEqual(finishRun(newer, { cwd: dir }).problems, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('the final check: missing --check, missing or extra rounds, reviews without a verdict', () => {
   const { dir, runDir, round } = startedRepo()
   try {
