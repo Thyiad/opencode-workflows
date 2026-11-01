@@ -21,7 +21,7 @@ Complete the entire plan.
 
 After implementation and validation, follow sections 5-7 of the `implementer` agent instructions for independent review, model-unavailability fallback, repair cycles, and the review-round limit. A failed reviewer invocation is not an approval.
 
-Write `APPROVED` to `$ARGUMENTS/STATUS` only after the selected reviewer returns `APPROVED` and every acceptance command passes. Never write it otherwise.
+Follow sections 4 and 8 for validation ownership and STATUS: with an explicit `Final acceptance owner: run-milestones.` handoff, write `APPROVED` after independent approval and impact-scoped validation; the runner must pass every acceptance command before committing. Without that handoff, run every acceptance command after review and before STATUS. Never report pending checks as passed.
 
 Do not stop after the first coding pass.
 

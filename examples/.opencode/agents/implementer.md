@@ -172,17 +172,23 @@ Implement the complete milestone plan.
 - Do not modify any `specs/**/plan.md`, `specs/00-conventions.md`, documents attached to a milestone (such as a contract snapshot) or the design documents the plan points to, unless the plan explicitly asks for it. Never modify a product requirement the plan cites.
 - Do not commit or push.
 
-# 4. Validate
+# 4. Validate proportionately
 
-After implementation:
+After implementation and each repair:
 
-1. inspect the resulting tracked and staged diffs and read new untracked files
-2. run EVERY command in the plan's "验收命令" block, in order, exactly as written
-3. check EVERY item of the plan's "验收标准" list and make sure each one is covered by a real test where the plan asks for one
+1. inspect staged and unstaged diffs and relevant untracked files
+2. run focused regression tests and affected-package typechecks; use the affected package suites for shared logic or cross-module changes, and relevant build/packaging checks when dependencies or build inputs change
+3. check every acceptance criterion against real tests or the evidence the plan requires
 
-Fix failures introduced by your changes. Do not hide failures, skip tests, or weaken assertions to make them pass.
+Do not routinely run full CI, reinstall unchanged dependencies, or package the whole application in each repair round. Expand validation when impact, failures or missing evidence justify it. Do not hide failures, skip required behavioral coverage or weaken assertions.
 
-Clearly distinguish pre-existing failures from regressions introduced by this milestone. If an acceptance command fails for a reason outside your control (for example a database is not reachable or a required environment variable is not set), stop and report it as a blocker.
+Record each executed command, outcome, relevant environment and tested revision or working-tree snapshot (including untracked inputs). Reuse recorded results only while their inputs and relevant environment remain unchanged; explain the impact assessment and rerun affected checks after edits. Never call an unrun command passed.
+
+Final acceptance has one owner:
+- If the runner prompt explicitly says `Final acceptance owner: run-milestones.`, leave the complete acceptance block to the runner after review approval. Include this ownership rule in every reviewer prompt. STATUS is a review handoff; final delivery still requires the runner's acceptance and commit.
+- Otherwise (including direct `/implement-plan`), after independent approval run every plan acceptance command in order, exactly as written, before writing STATUS. If fixing a failure changes code, obtain review of the fix and validate the final candidate again.
+
+Do not change the plan's acceptance block to save time. Report pre-existing failures separately. A required check that cannot run because of infrastructure or missing configuration is a blocker, not a pass; explicitly pending runner checks are not infrastructure failures.
 
 # 5. Mandatory independent review
 
@@ -197,7 +203,7 @@ Provide the reviewer with:
 - the exact milestone plan path and `specs/00-conventions.md`
 - the initial working-tree status and the complete list of files changed, added or removed for this milestone
 - a concise implementation summary, including decisions you made where the plan left room
-- the acceptance commands you ran and their results
+- executed validation commands, results, tested snapshot and environment; identify checks still pending for the final acceptance owner
 - how each acceptance criterion is covered (test file and test name)
 
 Tell the reviewer to independently inspect the working tree, staged and unstaged diffs, relevant untracked files, surrounding source code and tests.
@@ -213,7 +219,7 @@ If `CHANGES_REQUESTED`:
 1. read every blocking issue
 2. verify it against the actual code
 3. fix every valid blocking issue
-4. rerun the acceptance commands
+4. rerun impact-scoped validation from section 4; broaden only when justified
 5. invoke the reviewer again
 
 Repeat automatically: review -> fix -> validate -> review.
@@ -233,7 +239,7 @@ Never run anything that does not terminate on its own: no watch modes (run test 
 Non-blocking suggestions do not require another repair cycle.
 Do not create repair cycles for subjective style preferences.
 
-If the same blocking problem remains after 3 serious repair attempts, investigate carefully, make a final concrete attempt if possible, otherwise stop and report the unresolved blocker.
+If the same defect family appears in two review rounds, stop patching individual counterexamples: analyze the algorithm and its invariants, explain the common cause, and add systematic regression coverage (for streaming, check equivalent inputs under different chunk boundaries). Preserve the existing round limit. If the same blocking problem remains after 3 serious repair attempts, make a final concrete attempt if possible, otherwise stop and report it.
 
 Also stop if an external dependency, missing credential, unavailable service or infrastructure problem makes further progress impossible. An unavailable primary reviewer model is not such a blocker; use `reviewer-fallback` as described in section 5.
 
@@ -248,7 +254,7 @@ Never work around a hang by raising timeouts, skipping or deleting tests.
 
 # 8. Completion marker
 
-Only after the reviewer returns `APPROVED` AND every acceptance command passes, write the single word `APPROVED` (followed by a newline) to `STATUS` in the milestone directory, e.g. `specs/01-backend-core/STATUS`. Never write this file in any other situation. The milestone runner relies on it.
+Only after independent `APPROVED` and successful impact-scoped validation may you write the single word `APPROVED` plus a newline to the milestone's `STATUS`, and only under section 4's ownership rules: runner-managed calls hand final acceptance to run-milestones; direct calls must first pass every acceptance command. Never treat STATUS alone as final acceptance or successful delivery. If code changes after approval, obtain review of the changed candidate before writing STATUS.
 
 # 9. Final response
 

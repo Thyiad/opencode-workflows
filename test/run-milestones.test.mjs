@@ -796,3 +796,91 @@ test('PowerShell CLIXML errors are reduced to their HRESULT', async () => {
   assert.equal(powershellError('  plain text \n'), 'plain text')
   assert.equal(powershellError(undefined), '')
 })
+
+test('runner handoff owns final acceptance without granting success from STATUS alone', async () => {
+  const { validationNote, resumeNote } = await import('../src/run-milestones.mjs')
+  const note = validationNote()
+  assert.match(note, /Final acceptance owner: run-milestones\./u)
+  assert.match(note, /executes EVERY plan acceptance command in order and refuses to commit on failure/u)
+  assert.match(note, /STATUS alone is review approval, not a successful delivery/u)
+  assert.match(note, /including fallback reviewers/u)
+  assert.match(note, /changed inputs invalidate affected results/u)
+  const resumed = resumeNote({ spec: 'specs/01-example', changes: ' M src/app.js', review: true })
+  assert.doesNotMatch(resumed, /all acceptance commands passed/u)
+  assert.match(resumed, /impact-scoped validation/u)
+})
+
+// The whole runner against a fake opencode: with final acceptance handed to the
+// runner, STATUS=APPROVED from the agent is not enough. A failing acceptance
+// command blocks the commit and keeps STATUS, and the next run skips the agent,
+// re-runs acceptance and commits once it passes.
+test('a failing final acceptance blocks the commit; the next run re-runs only acceptance and commits', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'run-milestones-acceptance-'))
+  try {
+    const { work, git } = scratchRepository(directory, 'work', 'dev')
+    const calls = join(directory, 'agent-calls.txt')
+    const fake = join(directory, 'fake-opencode.cjs')
+    writeFileSync(fake, [
+      "const fs = require('node:fs')",
+      "if (process.argv[2] === '--version') { console.log('2.2.1'); process.exit(0) }",
+      "let prompt = ''",
+      "process.stdin.on('data', chunk => { prompt += chunk }).on('end', () => {",
+      '  fs.appendFileSync(process.env.FAKE_OPENCODE_CALLS, `${prompt}\\n---\\n`)',
+      "  fs.writeFileSync('feature.txt', 'done\\n')",
+      "  fs.writeFileSync('specs/01-demo/STATUS', 'APPROVED\\n')",
+      '})',
+      '',
+    ].join('\n'))
+    let opencodeBin = fake
+    if (process.platform === 'win32') {
+      opencodeBin = join(directory, 'fake-opencode.cmd')
+      writeFileSync(opencodeBin, `@"${process.execPath}" "${fake}" %*\r\n`)
+    } else {
+      writeFileSync(fake, `#!${process.execPath}\n${readFileSync(fake, 'utf8')}`, { mode: 0o755 })
+    }
+    mkdirSync(join(work, 'specs/01-demo'), { recursive: true })
+    writeFileSync(join(work, 'specs/01-demo/plan.md'), [
+      '# M01：示例', '', '## 验收命令', '', '```bash',
+      'node -e "process.exit(require(\'fs\').existsSync(\'pass\') ? 0 : 1)"', '```', '',
+    ].join('\n'))
+    mkdirSync(join(work, '.opencode/commands'), { recursive: true })
+    mkdirSync(join(work, '.opencode/agents'), { recursive: true })
+    writeFileSync(join(work, '.opencode/commands/implement-plan.md'), '---\nagent: implementer\n---\n\nImplement $ARGUMENTS/plan.md\n')
+    writeFileSync(join(work, '.opencode/agents/implementer.md'), '---\nmodel: fake/model\n---\n\nImplement.\n')
+    writeFileSync(join(work, '.gitignore'), '.milestone-logs/\npass\n')
+    git('add', '.')
+    git('commit', '-q', '-m', 'init')
+
+    const runner = join(repositoryRoot, 'src', 'run-milestones.mjs')
+    const runOnce = () => new Promise((resolvePromise, reject) => {
+      const child = spawn(process.execPath, [runner, '--only', '01'], {
+        cwd: work, env: { ...process.env, OPENCODE_BIN: opencodeBin, FAKE_OPENCODE_CALLS: calls }, stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let output = ''
+      child.stdout.on('data', chunk => { output += chunk })
+      child.stderr.on('data', chunk => { output += chunk })
+      child.on('error', reject)
+      child.on('close', code => resolvePromise({ code, output }))
+    })
+    const agentCalls = () => readFileSync(calls, 'utf8').split('\n---\n').filter(Boolean)
+
+    const failed = await runOnce()
+    assert.equal(failed.code, 1, failed.output)
+    assert.match(failed.output, /验收命令失败：node -e/u)
+    assert.equal(agentCalls().length, 1)
+    assert.match(agentCalls()[0], /Final acceptance owner: run-milestones\./u)
+    assert.equal(git('rev-list', '--count', 'HEAD').trim(), '1', 'nothing committed')
+    assert.equal(readFileSync(join(work, 'specs/01-demo/STATUS'), 'utf8'), 'APPROVED\n', 'STATUS kept for the next run')
+
+    writeFileSync(join(work, 'pass'), '')
+    const committed = await runOnce()
+    assert.equal(committed.code, 0, committed.output)
+    assert.match(committed.output, /审查已通过，直接重新验收/u)
+    assert.equal(agentCalls().length, 1, 'the agent is not run again')
+    assert.match(git('log', '-1', '--format=%s'), /^feat\(M01\): 示例/u)
+    assert.equal(git('show', 'HEAD:specs/01-demo/STATUS'), 'APPROVED\n')
+    assert.equal(git('show', 'HEAD:feature.txt'), 'done\n')
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

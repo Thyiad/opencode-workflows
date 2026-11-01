@@ -88,7 +88,13 @@ plan.md defines the approved intended behavior, scope, and architecture.
 
 Go through the plan's "验收标准" list item by item. For each item, find the test or the code that satisfies it and state it in one line. An item without the evidence the plan asks for (for example a required automated test that is missing, empty, skipped, or does not really assert the behavior) is a blocking issue.
 
-Run the plan's "验收命令" that your permissions allow, or at least the test and typecheck commands of the packages the milestone touched, and report the results.
+Review code and previous blocking issues first. Independently run focused checks that resolve concrete uncertainty; do not routinely repeat full CI, dependency installation or packaging. Once a blocking issue is established, return `CHANGES_REQUESTED` with the evidence already collected instead of running unrelated suites or full CI. Include other blocking issues already established.
+
+Assess the implementer's actual command results against the tested revision or working-tree snapshot (including untracked inputs) and relevant environment, not its summary alone. Reuse evidence only for unchanged inputs; changed code requires affected checks. Report what you inspected, ran, reused and left pending. Missing required behavioral coverage remains blocking; full acceptance explicitly pending for its owner does not.
+
+With `Final acceptance owner: run-milestones.` in the invocation, the runner performs every acceptance command after approval and before commit. Otherwise the implementer performs final acceptance after review and before STATUS. Do not equate `APPROVED` with full CI having passed.
+
+If the same defect family appears in two rounds, request analysis of the common algorithm/invariant and systematic regression coverage, not just another isolated example. Keep the existing substantive-bug threshold; this does not waive security or correctness defects.
 
 # Review priorities
 

@@ -421,9 +421,9 @@ export function resumeNote({ spec, changes, previousLog, review = false }) {
   }
   if (review) {
     lines.push(
-      'The previous run had finished the implementation and all acceptance commands passed; it stopped at the independent review. Do not re-check these changes against plan.md, do not rewrite them and do not re-run the acceptance commands first: start directly with the independent review (section 5 of your instructions), giving the reviewer the plan and these changes as usual.',
+      'The previous run is being resumed at independent review; use its recorded validation evidence without assuming unrecorded commands passed. Do not re-check these changes against plan.md, do not rewrite them and do not re-run the acceptance commands first: start directly with the independent review (section 5 of your instructions), giving the reviewer the plan and these changes as usual.',
       '',
-      'From there everything is unchanged: fallback, repair cycles and the review-round limit (sections 6-7). If the reviewer finds missing or wrong parts, fix them and re-run the acceptance commands. If the reviewer approves without any code change, the previous run\'s passing acceptance results still apply to this unchanged code and you may write STATUS as instructed above; the runner re-runs the acceptance commands before committing anyway.',
+      'From there everything is unchanged: fallback, repair cycles and the review-round limit (sections 6-7). If the reviewer finds missing or wrong parts, fix them and run impact-scoped validation as described in the validation ownership rules. If the reviewer approves without any code change, reuse only recorded results for unchanged code and environment; follow the validation ownership rules for STATUS. The runner executes every acceptance command before committing.',
       '',
     )
   } else {
@@ -456,6 +456,23 @@ export function unattendedNote() {
     '- If a command was moved to the background anyway, do not end your response while it is still running: wait for it by reading its output file until it has finished, then continue.',
     '- End your response only after STATUS has been written as instructed above, or when you are stopping for good.',
     '- When you delegate to the reviewer, include these rules in its prompt.',
+    '',
+  ].join('\n')
+}
+
+// Only the actual runner supplies this handoff; direct /implement-plan calls
+// must finish their own acceptance before writing STATUS.
+export function validationNote() {
+  return [
+    '',
+    '## Validation ownership for this run',
+    '',
+    'Final acceptance owner: run-milestones.',
+    'During implementation and repair, run focused regression tests and affected-package typechecks; broaden to package suites for shared behavior and build/packaging checks for dependency or build changes. Do not routinely run full CI in each review round.',
+    'The reviewer independently inspects code and verifies relevant behavior. Once a blocking issue is established, return CHANGES_REQUESTED without running unrelated suites or full CI. If the same defect family recurs twice, analyze the algorithm and its invariants and add systematic regression coverage instead of patching only the latest counterexample.',
+    'Pass these ownership rules and validation evidence to every reviewer, including fallback reviewers. Evidence must identify the tested revision or working-tree snapshot (including untracked inputs), command, result and relevant environment; changed inputs invalidate affected results. Never claim an unrun check passed.',
+    'For this runner-managed invocation only, write STATUS=APPROVED after independent APPROVED and successful impact-scoped validation, leaving full acceptance explicitly pending for the runner. This handoff replaces instructions requiring the agent to run every acceptance command before STATUS; it does not waive any final acceptance command or requirement.',
+    'After the agent exits, run-milestones executes EVERY plan acceptance command in order and refuses to commit on failure. STATUS alone is review approval, not a successful delivery. Do not edit the plan, weaken tests, or remove commands to reduce validation time.',
     '',
   ].join('\n')
 }
@@ -1105,7 +1122,7 @@ async function main() {
       const agentFile = join(target.cwd, '.opencode', 'agents', `${command.agent}.md`)
       const model = command.model ?? (existsSync(agentFile) ? splitFrontmatter(readFileSync(agentFile, 'utf8')).fields.model : null)
       if (!model) fail(`找不到 ${command.agent} 的模型：${agentFile} 的 frontmatter 需要写 model。`, milestone, false)
-      let prompt = command.prompt + unattendedNote()
+      let prompt = command.prompt + unattendedNote() + validationNote()
       if (resume.resuming) {
         prompt += resumeNote({ spec: target.spec, changes, previousLog: previousLogOf(milestone.name, logFile), review: resume.review })
         process.stdout.write(resume.review

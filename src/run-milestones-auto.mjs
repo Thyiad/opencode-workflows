@@ -10,7 +10,10 @@
 //      decision, on which this script re-runs the runner:
 //        accept   only the environment was at fault and no file changed since
 //                 the independent review approved: STATUS stays APPROVED, the
-//                 runner skips the agent, re-runs acceptance and commits
+//                 runner skips the agent, re-runs acceptance and commits. The
+//                 runner's acceptance is the first complete run (the agents run
+//                 focused checks only), so a failure there counts as a defect
+//                 until the log proves an environment cause
 //        review   Claude changed code: STATUS is cleared and the runner re-runs
 //                 with --review, so the opencode reviewer re-reviews everything
 //        resume   the implementation is unfinished: STATUS cleared, --resume
@@ -229,11 +232,13 @@ export function fixPrompt(context) {
     '',
     '## How the runner works',
     '',
-    `Read the header comment of \`${runnerPath}\` (the runner).` + ' In short: for a milestone whose STATUS is not `APPROVED` it runs the opencode implementer, who implements, validates, has an independent reviewer approve and then writes `APPROVED` into STATUS. For a milestone whose STATUS is `APPROVED` but not committed it skips the agent and re-runs the acceptance commands (the ```bash block under `## 验收命令` in plan.md) itself. Only when all of them pass does it commit (`git add -A`) and push.',
+    `Read the header comment of \`${runnerPath}\` (the runner).` + ' In short: for a milestone whose STATUS is not `APPROVED` it runs the opencode implementer, who implements, runs impact-scoped checks, has an independent reviewer approve and then writes `APPROVED` into STATUS. For a milestone whose STATUS is `APPROVED` but not committed it skips the agent and runs the acceptance commands (the ```bash block under `## 验收命令` in plan.md) itself. Only when all of them pass does it commit (`git add -A`) and push.',
+    '',
+    'The runner owns final acceptance (`Final acceptance owner: run-milestones.` in the agent prompt): during implementation and review only focused checks ran, so the runner\'s acceptance run is usually the first time the complete block, full CI included, ran on this code. A failing acceptance command is therefore a real defect in the milestone until the log proves otherwise; do not assume it is environmental because the review approved.',
     '',
     '## Choose `next`',
     '',
-    '- `accept`: the implementation was finished and approved by the independent review, and the failure was environmental or transient and is gone now. You changed no file in the repository, and the log shows no code change after the reviewer\'s approval. STATUS must contain exactly `APPROVED`; write it only when the log proves the review approved and just the runner\'s acceptance run failed. The runner then re-runs the acceptance commands and commits. If files did change during your round, the wrapper treats `accept` as `review`.',
+    '- `accept`: the implementation was finished and approved by the independent review, and the failure was environmental or transient and is gone now: the failing command passes when you rerun it unchanged, or the log shows one of the known environment causes of this machine. You changed no file in the repository, and the log shows no code change after the reviewer\'s approval. STATUS must contain exactly `APPROVED`; write it only when the log proves the review approved and just the runner\'s acceptance run failed. The runner then re-runs the acceptance commands and commits. If files did change during your round, the wrapper treats `accept` as `review`.',
     '- `review`: you changed code or tests to fix the failure, or the run stopped during the independent review. The wrapper clears STATUS and re-runs with `--review`: the opencode implementer starts with an independent review of all uncommitted changes (yours included), repairs what the reviewer finds, and the runner re-runs acceptance. Before answering, run the acceptance commands that failed (or the narrowest commands that cover your change) and make sure they pass.',
     '- `resume`: the implementation itself is unfinished (the agent timed out, crashed or stopped before completing plan.md). The wrapper clears STATUS and re-runs with `--resume`; a fresh agent finishes the work. Do not implement the rest of the plan yourself.',
     '- `give-up`: you cannot fix it safely, or the fix needs the user: a decision, a credential, a desktop application to close, a system or security setting, a conflict between plan.md and reality. Put the exact steps in `userActions`.',

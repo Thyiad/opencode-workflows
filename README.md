@@ -5,7 +5,7 @@
 | 命令 | 做什么 |
 |---|---|
 | `refine-plan` | 让 opencode 的 `/refine-plan` 自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先让 Claude Code 处理，再发邮件 |
-| `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：opencode 实现 → 独立审查 → 自己再跑一遍验收命令 → 提交 |
+| `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：opencode 实现 → 独立审查 → 统一执行完整验收 → 提交 |
 | `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让 Claude Code 无人值守地分析修复 |
 | `refine-and-run` | 从初版 plan 到提交的代码：先用 `refine-plan` 评审选中的全部 plan 并提交，全部通过后再 `run-milestones-auto`；有 plan 需要你就不写代码 |
 | `run-gated-stages` | 按流水线文件分阶段跑 `run-milestones-auto`，阶段之间做安全评审和收尾检查 |
@@ -58,7 +58,7 @@ refine-plan --help
    | `machineNotes` | 告诉无人值守的 Claude 的本机情况（已知的环境问题和处理办法） | 无 |
    | `pipelinesDir` | `run-gated-stages` 找流水线文件的目录 | `scripts/pipelines` |
 
-3. **规格目录**：`specs/00-conventions.md` 写所有规格共用的约定；每个规格一个目录 `specs/NN-<名字>/`，`NN` 至少两位、递增（`01`…`99`，之后 `100`…），里面是 `plan.md`。`plan.md` 的第一个 `# ` 标题是名称（`# M12：…`），必须有一节 `## 验收命令`，里面一个 ```` ```bash ```` 代码块，每行一条完整的命令。实现通过后 implementer 写入 `STATUS`（`APPROVED`），`run-milestones` 据此判断完成。
+3. **规格目录**：`specs/00-conventions.md` 写所有规格共用的约定；每个规格一个目录 `specs/NN-<名字>/`，`NN` 至少两位、递增（`01`…`99`，之后 `100`…），里面是 `plan.md`。`plan.md` 的第一个 `# ` 标题是名称（`# M12：…`），必须有一节 `## 验收命令`，里面一个 ```` ```bash ```` 代码块，每行一条完整的命令。实现通过后 implementer 写入 `STATUS`（`APPROVED`），`run-milestones` 据此进入最终验收，全部通过才提交；STATUS 本身不代表最终验收成功。
 4. **`.gitignore`** 加上运行记录目录：
 
    ```gitignore
@@ -115,6 +115,16 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 有 plan 需要你处理时，refine-plan 照常处理（Claude 先处理，再发邮件、打开会话），其余 plan 照常评审、提交，但**一行代码都不写**，终端里打印接着跑的命令。实现失败时同样由 run-milestones-auto 处理。重跑同一条命令就接着做：已实现的跳过；`refine-report.md` 已提交、结论是通过、评审时记下的文档版本和现在一致的（之后改过的，提交了也算改过），不再评审；`STATUS` 已存在的直接交给 `run-milestones-auto`。`--skip-refine` 不评审直接实现。
 
 开始前检查：本仓库或跨仓库的目标仓库在 master/main 上、又没带 `--allow-main` 时直接拒绝，不会先在那里提交 plan；选中的规格目录和 `--also` 的文档以外有未提交的改动时也拒绝（否则评审完才被 `run-milestones` 拒绝），确认属于本次里程碑时加 `--allow-dirty`。plan 提交只包含评审过的文件（评审删掉的文档也一并提交删除），暂存区里别的内容原样留着。有「需人工决定」问题的通过报告，即使你手动提交了，也不算就绪，除非当时或现在带了 `--accept-decisions`。开始写代码前会再检查一遍所有要实现的 plan：本轮的评审改了共用文档、让之前的通过失效时，不写代码，重跑会重新评审。全部已实现但还有没推送的提交时，交给 `run-milestones-auto` 补推送。参数怎么分给两个命令见 `refine-and-run --help`。
+
+### 分层验证与最终验收
+
+实现和修复轮次按影响范围跑回归测试、类型检查；共享逻辑扩大到相关包测试，依赖或构建改动补相应构建／打包验证。评审先看代码并定向验证，确认阻塞问题后及时返回，不在每轮重复完整 CI。同类缺陷出现两轮时，要求分析共同根因和算法不变量，补系统性回归覆盖。
+
+`run-milestones` 在启动提示中明确写入 `Final acceptance owner: run-milestones.`。这一模式下，独立 review 和定向验证通过后写 STATUS，把完整验收留给驱动统一执行；驱动仍按顺序执行 plan 中的每条验收命令，任何失败都会阻止提交，STATUS 保留，下次运行跳过 agent、只重新验收。`run-milestones-auto` 把这种失败先当作真实缺陷交给 Claude 分析：改了代码就清掉 STATUS、带 `--review` 重新评审。直接使用 `/implement-plan` 没有这条交接标记时，由 implementer 在审查通过后执行全部验收，再写 STATUS。这项优化不删除验收命令，也不会跳过最终门禁。
+
+每份验证证据应标明命令、结果、代码版本或工作区快照（含相关未跟踪文件）和环境。只复用输入未变的结果；修复后重跑受影响检查。未执行的最终检查要标明待执行，不能宣称通过。review 通过后若再修改代码，需复审变更后的版本。
+
+接入已有仓库时，同步 `.opencode/agents/implementer.md`、`reviewer.md`、`reviewer-fallback.md` 和 `commands/implement-plan.md` 的相关正文，并调整 `specs/00-conventions.md` 中的验收责任要求；`AGENTS.md` 会被每个编码助手会话加载，只放通用的验证原则，验收责任和 STATUS 规则指向 `implementer.md`，不要再抄一份。保留该仓库的模型、权限和项目约定。正在运行的会话不会可靠地热更新指令，更新供后续运行使用；不要在自动提交中的工作区混入这些改动，应等待运行结束或使用独立 worktree。
 
 ### run-milestones 与跨仓库占位
 
