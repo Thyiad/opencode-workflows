@@ -15,7 +15,7 @@
 
 ## 安装成全局命令
 
-需要 Node.js 22 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的自动处理和 `run-gated-stages` 的安全评审还需要 Claude Code（2.1.259 或更高，已登录；没有时照常运行，只是不自动处理）。
+需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的自动处理和 `run-gated-stages` 的安全评审还需要 Claude Code（2.1.259 或更高，已登录；没有时照常运行，只是不自动处理）。
 
 ```bash
 git clone git@gitee.com:Thyiad/opencode-workflows.git
