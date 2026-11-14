@@ -4,18 +4,18 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `refine-plan` | 让 opencode 的 `/refine-plan` 自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先让 Claude Code 处理，再发邮件 |
+| `refine-plan` | 让 opencode 的 `/refine-plan` 自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先交给 OpenCode 兜底会话处理，再发邮件 |
 | `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：opencode 实现 → 独立审查 → 统一执行完整验收 → 提交 |
-| `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让 Claude Code 无人值守地分析修复 |
+| `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让 OpenCode 兜底会话无人值守地分析修复 |
 | `refine-and-run` | 从初版 plan 到提交的代码：先用 `refine-plan` 评审选中的全部 plan 并提交，全部通过后再 `run-milestones-auto`；有 plan 需要你就不写代码 |
-| `run-gated-stages` | 按流水线文件分阶段跑 `run-milestones-auto`，阶段之间做安全评审和收尾检查 |
+| `run-gated-stages` | 按流水线文件分阶段跑 `run-milestones-auto`，阶段之间做安全评审（Claude Code）和收尾检查 |
 | `opencode-workflows-mail` | 发一封测试邮件，确认邮件通知配好了 |
 
 每个命令都有 `--help`；完整的行为说明在 `src/` 下各文件开头的注释里。
 
 ## 安装成全局命令
 
-需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的自动处理和 `run-gated-stages` 的安全评审还需要 Claude Code（2.1.259 或更高，已登录；没有时照常运行，只是不自动处理）。
+需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的失败兜底用你已经在用的 OpenCode 后台服务（通常是 OpenCode 桌面端运行的那个，2.1.4 或更高），见下文「OpenCode 兜底会话」；连不上时照常运行，只是不自动处理。`run-gated-stages` 的安全评审仍然需要 Claude Code（2.1.259 或更高，已登录）。
 
 ```bash
 git clone git@gitee.com:Thyiad/opencode-workflows.git
@@ -54,9 +54,10 @@ refine-plan --help
    | `name` | 邮件标题里的标签、发件人名称 | 仓库目录名 |
    | `commitScope` | 里程碑提交使用的 scope，例如 `asset`，生成 `feat(asset): …`；跨仓库提交使用目标仓库自己的配置 | 本仓库用 `MNN`，跨仓库不带 scope |
    | `requiredEnv` | 跑里程碑前必须设置的环境变量：`{ "变量名": "说明" }` | 无 |
-   | `protectedDocs` | 无人值守的 Claude 修复和安全评审不许改的文档（另外总是保护 `specs/**/plan.md`、`specs/00-conventions.md`） | 无 |
-   | `machineNotes` | 告诉无人值守的 Claude 的本机情况（已知的环境问题和处理办法） | 无 |
+   | `protectedDocs` | 无人值守的兜底会话和安全评审不许改的文档（另外总是保护 `specs/**/plan.md`、`specs/00-conventions.md`） | 无 |
+   | `machineNotes` | 告诉无人值守的兜底会话的本机情况（已知的环境问题和处理办法） | 无 |
    | `pipelinesDir` | `run-gated-stages` 找流水线文件的目录 | `scripts/pipelines` |
+   | `fallback` | 兜底会话的设置：`model`（`provider/model[#variant]`）、`agent`（可选），见「OpenCode 兜底会话」 | 模型 `gogogo/claude-opus-5-5`，agent 用服务默认 |
 
 3. **规格目录**：`specs/00-conventions.md` 写所有规格共用的约定；每个规格一个目录 `specs/NN-<名字>/`，`NN` 至少两位、递增（`01`…`99`，之后 `100`…），里面是 `plan.md`。`plan.md` 的第一个 `# ` 标题是名称（`# M12：…`），必须有一节 `## 验收命令`，里面一个 ```` ```bash ```` 代码块，每行一条完整的命令。实现通过后 implementer 写入 `STATUS`（`APPROVED`），`run-milestones` 据此进入最终验收，全部通过才提交；STATUS 本身不代表最终验收成功。
 4. **`.gitignore`** 加上运行记录目录：
@@ -85,7 +86,7 @@ refine-and-run --only 35,36                  # 先评审 M35、M36 的 plan，�
 refine-and-run --from 35 --to 37 --dry-run   # 看每个里程碑要做什么
 
 run-milestones --dry-run                     # 列出各里程碑的状态
-run-milestones-auto --only 35                # 实现 M35，失败时 Claude 修复，结束发邮件
+run-milestones-auto --only 35                # 实现 M35，失败时兜底会话修复，结束发邮件
 run-milestones-auto --from 35 --to 37
 run-gated-stages --pipeline oauth --dry-run
 ```
@@ -100,7 +101,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 
 收尾检查（无人值守和交互两种入口都做）：改动只限范围内的文档、每轮评审前都用 `--check` 记录了文档版本、通过的正是当前内容、轮次没有超限、验收命令能解析。结果写进规格目录的 `refine-report.md`；过程记录在 `.plan-refine-logs/`。不提交。
 
-需要你处理时——运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题——先交给 Claude Code（`claude -p`）处理一轮（`--fix-rounds`，默认 1；0 不处理）。Claude 只能改范围内的文档：能从代码、约定和需求文档里找到答案的阻塞问题它直接改，然后**重新评审一遍**（新的 opencode 会话，从第 1 轮开始，所以评审员也会复核 Claude 的修改）；真正要你决定的事它不替你决定，只把每个问题整理成选项和推荐写进邮件。改了范围以外的文件就停下，不再评审。还需要你时发邮件，并在终端里用 Remote Control 打开那个 Claude 会话（打开时自动发第一条消息，请它简短交代要你决定的问题、选项和建议，不用往上翻调查过程）：电脑上直接接手，或在手机 Claude App → Code 里接手；处理好后按邮件里「处理好后继续」的命令重跑。批量时每个规格各自处理，汇总邮件里列出每个要接管的会话，终端里打开第一个。`--accept-decisions` 让「需人工决定」的问题不再拦住通过（你做完决定、写进 plan 后重跑时用），`--no-handover` 不打开会话。Claude 处理过时，`refine-report.md` 末尾多一节「无人值守 Claude 的处理」，并列出之前各次运行的记录目录。
+需要你处理时——运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题——先交给 OpenCode 兜底会话处理一轮（`--fix-rounds`，默认 1；0 不处理）。它只能改范围内的文档（会话权限只放行这些文档和它的结论文件）：能从代码、约定和需求文档里找到答案的阻塞问题它直接改，然后**重新评审一遍**（新的 opencode 会话，从第 1 轮开始，所以评审员也会复核兜底会话的修改）；真正要你决定的事它不替你决定，只把每个问题整理成选项和推荐写进邮件。改了范围以外的文件或提交了就停下，不再评审。还需要你时，会话停止自动修改，整理出要你决定的问题、选项和建议，然后发邮件，写明会话标题、会话 ID、项目目录和打开方式：在已配对的手机或电脑上打开同一个会话继续；处理好后按邮件里「处理好后继续」的命令重跑。批量时每个规格各自处理，汇总邮件里列出每个要接管的会话。`--accept-decisions` 让「需人工决定」的问题不再拦住通过（你做完决定、写进 plan 后重跑时用），`--no-handover` 见「OpenCode 兜底会话」。兜底会话处理过时，`refine-report.md` 末尾多一节「无人值守兜底会话的处理」，并列出会话 ID 和之前各次运行的记录目录。
 
 退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题，1 运行失败。
 
@@ -112,7 +113,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 2. 评审通过的 plan 逐个提交：`plan.md`、`--also` 的文档和 `refine-report.md`，提交信息 `docs(M35): 完善 plan：…`，跨仓库占位在目标仓库里提交。只提交评审时的版本：评审之后又改过（比如接管会话时）的不提交，下次重新评审；
 3. **全部 plan 就绪后才写代码**：用同样的选择跑一次 `run-milestones-auto`，实现、审查、验收、提交并推送。
 
-有 plan 需要你处理时，refine-plan 照常处理（Claude 先处理，再发邮件、打开会话），其余 plan 照常评审、提交，但**一行代码都不写**，终端里打印接着跑的命令。实现失败时同样由 run-milestones-auto 处理。重跑同一条命令就接着做：已实现的跳过；`refine-report.md` 已提交、结论是通过、评审时记下的文档版本和现在一致的（之后改过的，提交了也算改过），不再评审；`STATUS` 已存在的直接交给 `run-milestones-auto`。`--skip-refine` 不评审直接实现。
+有 plan 需要你处理时，refine-plan 照常处理（兜底会话先处理，再整理待决事项、发邮件），其余 plan 照常评审、提交，但**一行代码都不写**，终端里打印接着跑的命令。实现失败时同样由 run-milestones-auto 处理。重跑同一条命令就接着做：已实现的跳过；`refine-report.md` 已提交、结论是通过、评审时记下的文档版本和现在一致的（之后改过的，提交了也算改过），不再评审；`STATUS` 已存在的直接交给 `run-milestones-auto`。`--skip-refine` 不评审直接实现。
 
 开始前检查：本仓库或跨仓库的目标仓库在 master/main 上、又没带 `--allow-main` 时直接拒绝，不会先在那里提交 plan；选中的规格目录和 `--also` 的文档以外有未提交的改动时也拒绝（否则评审完才被 `run-milestones` 拒绝），确认属于本次里程碑时加 `--allow-dirty`。plan 提交只包含评审过的文件（评审删掉的文档也一并提交删除），暂存区里别的内容原样留着。有「需人工决定」问题的通过报告，即使你手动提交了，也不算就绪，除非当时或现在带了 `--accept-decisions`。开始写代码前会再检查一遍所有要实现的 plan：本轮的评审改了共用文档、让之前的通过失效时，不写代码，重跑会重新评审。全部已实现但还有没推送的提交时，交给 `run-milestones-auto` 补推送。参数怎么分给两个命令见 `refine-and-run --help`。
 
@@ -120,7 +121,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 
 实现和修复轮次按影响范围跑回归测试、类型检查；共享逻辑扩大到相关包测试，依赖或构建改动补相应构建／打包验证。评审先看代码并定向验证，确认阻塞问题后及时返回，不在每轮重复完整 CI。同类缺陷出现两轮时，要求分析共同根因和算法不变量，补系统性回归覆盖。
 
-`run-milestones` 在启动提示中明确写入 `Final acceptance owner: run-milestones.`。这一模式下，独立 review 和定向验证通过后写 STATUS，把完整验收留给驱动统一执行；驱动仍按顺序执行 plan 中的每条验收命令，任何失败都会阻止提交，STATUS 保留，下次运行跳过 agent、只重新验收。`run-milestones-auto` 把这种失败先当作真实缺陷交给 Claude 分析：改了代码就清掉 STATUS、带 `--review` 重新评审。直接使用 `/implement-plan` 没有这条交接标记时，由 implementer 在审查通过后执行全部验收，再写 STATUS。这项优化不删除验收命令，也不会跳过最终门禁。
+`run-milestones` 在启动提示中明确写入 `Final acceptance owner: run-milestones.`。这一模式下，独立 review 和定向验证通过后写 STATUS，把完整验收留给驱动统一执行；驱动仍按顺序执行 plan 中的每条验收命令，任何失败都会阻止提交，STATUS 保留，下次运行跳过 agent、只重新验收。`run-milestones-auto` 把这种失败先当作真实缺陷交给兜底会话分析：改了代码就清掉 STATUS、带 `--review` 重新评审。直接使用 `/implement-plan` 没有这条交接标记时，由 implementer 在审查通过后执行全部验收，再写 STATUS。这项优化不删除验收命令，也不会跳过最终门禁。
 
 每份验证证据应标明命令、结果、代码版本或工作区快照（含相关未跟踪文件）和环境。只复用输入未变的结果；修复后重跑受影响检查。未执行的最终检查要标明待执行，不能宣称通过。review 通过后若再修改代码，需复审变更后的版本。
 
@@ -137,6 +138,103 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 ```
 
 驱动脚本到 M25 时切到 `../OPOC`，用那边的 `.opencode` 实现那份规格，在那边提交；那个仓库 `workflows.json` 的 `requiredEnv` 也要满足。现在也可以直接在那个仓库里运行 `run-milestones`，不再需要占位。
+
+## OpenCode 兜底会话
+
+`refine-plan`、`run-milestones-auto`（以及调用它们的 `refine-and-run`、`run-gated-stages` 的各阶段）遇到失败、评审阻塞或需要你决定的事时，把整个失败上下文交给你已经在用的 OpenCode 服务上的一个**独立会话**，让它在 `--fix-rounds` 轮、每轮 `--fallback-timeout-minutes`（默认 60 分钟）内分析、修复，并写出经过校验的结论。同一任务的后续轮次继续这一个会话；仍需要你时，它停止自动修改、整理出待决事项，然后通知你。会话在服务上，工作流进程结束后照样能从已配对的手机或电脑打开、继续。
+
+主流程不变：implementer、reviewer、plan-editor 等仍然各自用 agent 文件里的模型，在 `opencode run --standalone` 的私有进程里跑，看门狗、超时和进程树清理照旧有效。只有兜底会话放在共享服务上，它拿到的是原任务的上下文（失败信息、日志路径、git 状态），不是把原来的会话搬过去。
+
+### 用哪个服务
+
+兜底会话必须和你配对手机的是同一个服务，按这个顺序选，**从不自己启动服务**：
+
+1. `--opencode-server <url>`；
+2. 环境变量 `OPENCODE_WORKFLOWS_SERVER`；
+3. 默认：OpenCode 后台服务的登记文件 `$XDG_STATE_HOME/opencode/service.json`（默认 `~/.local/state/opencode/service.json`）。OpenCode 桌面端运行并登记这个服务，`opencode` 命令行和配对的 App 连的也是它。
+
+认证：登记的服务用登记文件里的密码（HTTP Basic，用户名 `opencode`，和 OpenCode 客户端一样）；明确指定的服务用环境变量 `OPENCODE_PASSWORD`（或 `OPENCODE_SERVER_PASSWORD`，和 `opencode --server` 相同）；指定的地址就是登记的那个时沿用登记的密码。登记里的进程号和正在应答的进程对不上时拒绝使用，不会连到别的服务上。启动时终端里打印实际使用的服务地址、版本和模型，例如：
+
+```text
+兜底会话：http://127.0.0.1:49374（OpenCode 2.2.7，桌面端运行的后台服务）；模型 gogogo/claude-opus-5-5（默认值）
+```
+
+注意命令行和桌面端的版本可以不同（例如命令行 2.1.4、桌面端的服务 2.2.7），兜底只认服务的版本，需要 2.1.4 或更高。
+
+### 用哪个模型
+
+兜底模型独立于主流程，按这个顺序取第一个设置了的：
+
+1. `--fallback-model <provider/model[#variant]>`
+2. 环境变量 `OPENCODE_WORKFLOWS_FALLBACK_MODEL`
+3. 仓库的 `.opencode/workflows.json`：`"fallback": { "model": "…", "agent": "…" }`（`agent` 可选，默认用服务的默认 agent）
+4. 默认 `gogogo/claude-opus-5-5`
+
+```bash
+run-milestones-auto --only 35 --fallback-model gogogo/claude-opus-5-5
+export OPENCODE_WORKFLOWS_FALLBACK_MODEL=gogogo/claude-opus-5-5   # 本机所有仓库
+```
+
+```json
+{ "fallback": { "model": "gogogo/claude-opus-5-5" } }
+```
+
+开始前会在服务上检查这个模型存在且启用。模型的 provider（中转站地址、API Key）只在 OpenCode 自己的配置和凭据里，这里只用 `provider/model` 这个名字，不读也不写任何凭据。
+
+### 共享服务的环境
+
+共享服务是桌面端启动的，它的环境变量不是你运行命令的这个终端的。兜底会话的命令只额外拿到两样（通过会话环境设置，值不写进日志）：这个终端的 `PATH`（找到同样的 node、pnpm），以及 `workflows.json` 的 `requiredEnv` 里列出的变量。别的环境变量、邮件配置都不会交给它。
+
+### 无人值守时的权限与取消
+
+- 会话权限在 agent 自己的规则之后追加：不许提问（没人回答），不许启动子 agent（它的会话不会被跟踪和取消），不许 `git commit/push/reset/checkout/restore/stash/clean/rebase/merge/switch/cherry-pick/revert/am`，不许运行 `opencode` 和本工具的命令（不会递归兜底），不许改受保护文档；`refine-plan` 的兜底只许改范围内的文档和它自己的结论文件。仍然冒出来的授权请求会被自动拒绝并记进日志，不会让会话一直等着。不会为了无人值守而全局放开任何权限。交给你之后，提问和子 agent 恢复 agent 原有的规则。
+- 不信会话的话：轮次结束后脚本照旧检查范围外的改动、工作区指纹（`accept` 有改动就降级为 `review`）、HEAD（这一轮里有提交就停下），修复后照旧重新评审、验收，由驱动脚本提交推送。
+- 超时、Ctrl+C、模型反复失败（重试 4 次以上）或连不上服务时，只通过 API 取消这个会话的这次执行，然后确认：服务不再运行它，它启动的命令也都停了（留在后台的命令会被结束）。会话和历史保留，服务和别的会话不受影响。**确认不了就不再推进**：不跑下一轮、不重跑驱动脚本、不做交接摘要，邮件里明确说它可能还在运行，请你先在 OpenCode 里停止它。批量评审（`refine-plan --only …`）时，某个规格的兜底执行或交接摘要确认不了已停止，就中止整个批次：已有结果保留，后面的规格记为「未评审」，本次不算成功，汇总里写明可能还在运行的会话 ID。
+- 结论写在每次运行、每个任务、每一轮各自的结论文件里（`.milestone-logs/fallback/<运行>/<里程碑>/round-N.json`、`.plan-refine-logs/fallback/<运行>/<规格>/round-N.json`），带这一轮的随机 nonce；开始前先删掉同名旧文件。文件缺失、格式不对、nonce 不对、会话以失败结束、超时，都算没有结论，不会当成成功。OpenCode 的 `--format json` 是事件流，不是 JSON-schema 结论，所以不用它。
+
+决策语义不变：`refine-plan` 是 `rerun` / `give-up`，`run-milestones-auto` 是 `accept` / `review` / `resume` / `give-up`，字段都是 `rootCause`、`summary`、`actionsTaken`、`userActions`。
+
+### 接管：手机、电脑都行
+
+仍然需要你时：
+
+1. 自动修改已经停止（上一轮正常结束，或取消已确认）；
+2. 会话的工具全部禁用（`* * deny`），最后一条消息请它整理：要你决定的问题、各自的选项和后果、它的建议、它已经做了什么、处理好后运行哪条命令；
+3. 摘要这一轮确认已停止后，会话才改成人工模式：之前禁止的提交、推送等操作改为先问你；标题加上「· 待你处理」；
+4. 发邮件（同时打印在终端）：会话标题、真实的会话 ID、项目目录、服务、整理好的待决事项和打开方式。
+
+不需要终端是 TTY，也不占着终端等你：命令发完通知就退出。打开方式：
+
+- **手机**：已配对的 OpenCode App → 对应项目 → 会话列表里按标题找；
+- **电脑**：OpenCode 桌面端打开同一项目找同名会话，或在终端运行 `opencode --session <会话 ID> <项目目录>`（指定了服务时加 `--server <url>`）。
+
+这里不拼会话链接：没有经过验证的会话深链接，`opencode pair` 给出的是一次性配对凭据，不是会话地址。每个创建过的会话都记在 `.milestone-logs/fallback-sessions.jsonl` 或 `.plan-refine-logs/fallback-sessions.jsonl`（会话 ID、标题、项目、服务地址、模型，不含密码），即使那一轮随后失败也留得住。标题形如 `OPOC-DSH · M22 实现失败兜底 · 11-15 09:30`、`OPOC-DSH · M35 plan 评审兜底 · 11-15 09:30`，分得清仓库、里程碑或规格和用途。
+
+`--no-handover`：不做第 2、3 步。会话照样保留、照样在邮件里给出标题、ID 和打开方式，但没有交接摘要（少一次模型调用），权限也保持无人值守时的限制。它不再表示「不在终端里打开会话」——新实现本来就不在终端里打开任何东西。
+
+### 处理好后继续
+
+按邮件里「处理好后继续」的命令重跑（`refine-and-run` 时就是同一条命令）。重跑总是重新评审、验收：在会话里改过的 plan 会重新评审，改过的代码会带 `--review` 重新审查（或按邮件提示加 `--resume`），驱动脚本自己验收通过才提交、推送；不会只凭会话说「修好了」就继续提交。
+
+### 从 Claude 兜底迁移
+
+- `--claude-timeout-minutes` 改名为 `--fallback-timeout-minutes`，旧名仍然有效（会提示一次）；`refine-and-run` 会把旧名换成新名再转给两个子命令。
+- 不再需要为兜底安装、登录 Claude Code，也不再用 Remote Control。`run-gated-stages` 自己的安全评审**暂时仍然用 Claude Code**（`claude -p`，需要 2.1.259 或更高并已登录），它调用的 `run-milestones-auto` 阶段失败时则走 OpenCode 兜底。
+
+### 常见错误
+
+| 提示 | 处理 |
+|---|---|
+| 找不到 OpenCode 后台服务的登记 | 打开 OpenCode 桌面端（它会启动并登记后台服务），或用 `--opencode-server` 指定 |
+| 连不上 OpenCode 服务 … | 桌面端没在运行或刚重启：打开它后重跑 |
+| 后台服务登记的进程 … 不是正在应答的进程 | 登记过期：重新打开桌面端，或用 `--opencode-server` 明确指定 |
+| 拒绝了认证 | 指定的服务要密码：设置 `OPENCODE_PASSWORD` |
+| 版本 … 太旧 | 升级运行服务的 OpenCode（桌面端） |
+| 服务上没有模型 … / 被禁用 | 检查 OpenCode 的 provider 配置，或用 `--fallback-model` 换一个 |
+| 兜底会话没有写出结论文件 / 结论文件格式不对 | 看日志 `fallback-*.log` 和会话本身；会话已停止，按邮件打开它处理 |
+| 没能确认它已停止 | 先在 OpenCode 里打开该会话停止任务、确认没有命令在跑，再处理或重跑 |
+
+这些情况都不会再去兜底「兜底」：有限重试后报告，交给你处理。
 
 ## 邮件通知
 
@@ -159,7 +257,7 @@ MAIL_FROM_NAME=opencode-workflows
 opencode-workflows-mail --test
 ```
 
-配置只交给发信模块，不进环境变量，opencode 和 Claude 都读不到。
+配置只交给发信模块，不进环境变量，opencode 和兜底会话都读不到。
 
 ## 开发
 
@@ -167,4 +265,4 @@ opencode-workflows-mail --test
 npm test
 ```
 
-测试不访问网络，不发邮件，不需要 opencode：涉及 opencode 的流程用一个假的 opencode 跑。以后要发布到 npm，把 `package.json` 里的 `"private": true` 去掉、确认包名，然后 `npm publish`；安装方式变成 `npm install -g opencode-workflows`，用法不变。
+测试不访问网络，不发邮件，不需要 opencode 和模型：涉及 opencode 的流程用一个假的 opencode 跑，兜底会话用测试里起在本机随机端口上的假 OpenCode 服务（`test/fake-opencode-server.mjs`），子进程的 `XDG_STATE_HOME` 指向空目录，碰不到你真正的后台服务。以后要发布到 npm，把 `package.json` 里的 `"private": true` 去掉、确认包名，然后 `npm publish`；安装方式变成 `npm install -g opencode-workflows`，用法不变。

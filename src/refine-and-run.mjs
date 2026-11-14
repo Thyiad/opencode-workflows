@@ -3,15 +3,15 @@
 // of the current repository (one, or several with --only/--from/--to):
 //
 //   1. refine-plan reviews every plan that still needs it, one after another
-//      (refine-plan --only …). When one needs the user, refine-plan lets Claude
-//      settle what it can, then mails and hands the Claude session over (see
-//      refine-plan.mjs); the other plans are still reviewed.
+//      (refine-plan --only …). When one needs the user, refine-plan lets an
+//      OpenCode fallback session settle what it can, then has it sum up and
+//      mails how to open it (see refine-plan.mjs); the other plans are still reviewed.
 //   2. each approved plan is committed (plan.md, the --also documents and
 //      refine-report.md) in its repository, exactly as it was reviewed: a plan
 //      edited afterwards, during the handover say, is left for the next run.
 //   3. only when every plan in scope is ready, run-milestones-auto implements
 //      them with the same selection: implement, review, accept, commit, push;
-//      its failures are fixed by Claude, mailed and handed over as before.
+//      its failures go to a fallback session, mailed and handed over as before.
 // While any plan still needs the user, no code is written.
 //
 // Running the same command again carries on: an implemented milestone (STATUS
@@ -48,12 +48,14 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 
 从初版 plan 一路到提交的代码，无人值守：
   1. refine-plan 逐个评审、完善选中的 plan。某个 plan 需要你处理时（失败、达到轮次上限、有「需人工决定」
-     的问题），refine-plan 先交给 Claude 处理；还需要你就发邮件、在终端里打开 Claude 会话。其他 plan 照常评审。
+     的问题），refine-plan 先交给 OpenCode 兜底会话处理；还需要你时，会话停止自动修改、整理出要你决定的
+     问题，再发邮件写明怎样在已配对的手机或电脑上打开这个会话。其他 plan 照常评审。
   2. 评审通过的 plan 逐个提交（plan.md、--also 的文档和 refine-report.md）。
   3. 选中的 plan 全部就绪后，才用同样的选择跑 run-milestones-auto：实现、审查、验收、提交并推送；
-     失败时 Claude 修复，修不好就发邮件、打开会话。
+     失败时交给兜底会话修复，修不好就同样停下、整理、发邮件。
   还有 plan 需要你处理时，一行代码都不写。
-处理好后重跑同一条命令（终端里会打印）：已实现的跳过，评审已通过并提交、之后没改过的 plan 不再评审。
+处理好后重跑同一条命令（终端里会打印）：已实现的跳过，评审已通过并提交、之后没改过的 plan 不再评审；
+在会话里改过的 plan 会重新评审，改过的代码会重新审查、验收后才提交。
 
 选项：
   <规格目录>、--only、--from、--to   选择里程碑，同 run-milestones（--only 35、--only 35,36、--only 35-37,40、
@@ -62,9 +64,10 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
   --dry-run                     只列出每个里程碑要做什么
   -h, --help                    显示本说明
 只给 refine-plan：--max-rounds、--also、--accept-decisions
-两边都给：--fix-rounds、--claude-timeout-minutes、--notify-config、--no-handover、
-          --agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
+两边都给：--fix-rounds、--fallback-timeout-minutes（旧名 --claude-timeout-minutes）、--fallback-model、
+          --opencode-server、--notify-config、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
+兜底会话的服务和模型怎么选见 refine-plan --help。
 
 退出码：0 全部完成；还有 plan 需要你处理时是 refine-plan 的退出码（1 失败、3 未解决、4 待你决定）；
 实现失败时是 run-milestones-auto 的（1）；130 手动中断。
@@ -73,21 +76,28 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 // Option → whether it takes a value.
 const REFINE_ONLY = new Map([['--max-rounds', true], ['--also', true], ['--accept-decisions', false]])
 const SHARED = new Map([
-  ['--fix-rounds', true], ['--claude-timeout-minutes', true], ['--notify-config', true], ['--no-handover', false],
+  ['--fix-rounds', true], ['--fallback-timeout-minutes', true], ['--fallback-model', true], ['--opencode-server', true],
+  ['--notify-config', true], ['--no-handover', false],
   ['--agent-timeout-hours', true], ['--stall-minutes', true], ['--stall-cpu-seconds', true],
 ])
+// Old names, passed on under the new one so the two commands do not both warn.
+const RENAMED = new Map([['--claude-timeout-minutes', '--fallback-timeout-minutes']])
 // The options of run-milestones-auto and the runner that take a value; the others are flags.
 const AUTO_VALUE = new Set(['--command-timeout-minutes'])
 
 export function parseArgs(argv, cwd = process.cwd()) {
   const options = { spec: null, only: null, from: null, to: null, skipRefine: false, dryRun: false, help: false,
-    acceptDecisions: false, notifyConfig: DEFAULT_CONFIG_FILE, refineArgs: [], autoArgs: [], passArgs: [] }
+    acceptDecisions: false, notifyConfig: DEFAULT_CONFIG_FILE, refineArgs: [], autoArgs: [], passArgs: [], deprecated: [] }
   for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index]
+    let arg = argv[index]
     const value = () => {
       const next = argv[++index]
       if (next === undefined || next.startsWith('--')) throw new Error(`${arg} 需要一个值`)
       return next
+    }
+    if (RENAMED.has(arg)) {
+      options.deprecated.push(`${arg} 已改名为 ${RENAMED.get(arg)}（旧名仍然有效）`)
+      arg = RENAMED.get(arg)
     }
     if (arg === '--only') options.only = value()
     else if (arg === '--from') options.from = value()
@@ -279,7 +289,7 @@ function git(args, cwd) {
 function runChild(script, args) {
   process.stdout.write(`\n$ ${basename(script, '.mjs')} ${args.map(arg => (/\s/u.test(arg) ? `"${arg}"` : arg)).join(' ')}\n`)
   return new Promise(resolvePromise => {
-    // In this terminal: the child's handover opens an interactive Claude session here.
+    // In this terminal, so its output and Ctrl+C reach the user directly.
     const child = spawn(process.execPath, [script, ...args], { cwd: root, stdio: 'inherit', env: process.env })
     children.add(child)
     child.on('close', code => { children.delete(child); resolvePromise(code ?? 1) })
@@ -393,6 +403,7 @@ async function main() {
   let options
   try { options = parseArgs(process.argv.slice(2)) } catch (error) { process.stderr.write(`\n✗ ${error.message}\n  用法：refine-and-run --help\n`); process.exit(1) }
   if (options.help) { process.stdout.write(USAGE); return }
+  for (const note of options.deprecated) process.stderr.write(`⚠ ${note}\n`)
   let mailConfig = null
   try { mailConfig = loadMailConfig(options.notifyConfig) } catch (error) { process.stderr.write(`⚠ ${error.message}。本次不发邮件。\n`) }
   const deps = createDeps(options, mailConfig)

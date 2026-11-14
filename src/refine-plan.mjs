@@ -16,15 +16,18 @@
 //   4. regenerate <milestone>/refine-report.md from the records, so the
 //      rounds, the unresolved issues and the full diff are the runner's own
 //   5. when the run needs the user (it failed, blocking issues are left at the
-//      round limit, or 需人工决定 items wait), start headless Claude Code on it
-//      (claude.mjs). Claude settles what it safely can in the documents in scope
-//      and answers `rerun` (the review runs again, from round 1, so the reviewer
-//      checks Claude's edits too) or `give-up` (it cannot: above all every real
-//      decision, which it analyses for the user instead). At most --fix-rounds
-//      rounds (default 1); a later round resumes the same session.
-//   6. send an email (notify-mail.mjs settings, when present); when the user is
-//      still needed, reopen that Claude session in this terminal with Remote
-//      Control, so the user can take over here or from the Claude app.
+//      round limit, or 需人工决定 items wait), hand it to an OpenCode fallback
+//      session on the user's shared service (fallback.mjs). The session settles
+//      what it safely can in the documents in scope and answers `rerun` (the
+//      review runs again, from round 1, so the reviewer checks its edits too)
+//      or `give-up` (it cannot: above all every real decision, which it
+//      analyses for the user instead). At most --fix-rounds rounds (default
+//      1); a later round continues the same session.
+//   6. when the user is still needed, the session stops working on its own and
+//      sums up what is left to decide (unless --no-handover); then send an
+//      email (notify-mail.mjs settings, when present) that names the session,
+//      so the user continues it from the paired phone or desktop. Nothing
+//      waits for a terminal.
 //
 // Nothing is committed: review the diff and refine-report.md, then commit.
 // refine-and-run.mjs commits an approved plan and goes on to implement it.
@@ -72,16 +75,18 @@
 // 3 finished with blocking issues left, 1 anything else. A batch exits with the
 // worst of its specs.
 import { spawnSync } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { canHandover, checkClaude, handover, runClaude, sessionLines } from './claude.mjs'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
+import {
+  DEFAULT_TIMEOUT_MINUTES, SESSION_NOTE, answerSection, decisionSlot, fallbackSettings, handover, humanRules, modelLabel, prepareFallback,
+  recordSession, runId as newRunId, runRound, serverLabel, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
+} from './fallback.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import {
   MILESTONE_NUMBER, MIN_OPENCODE_VERSION, acceptanceCommands, crossRepoTarget, expandCommand, formatDuration, installInterruptHandler, listMilestones,
-  milestoneTitle, opencodeVersionSupported, parseNumberSpec, readProcessTable, run, selectMilestones, splitFrontmatter, stoppedNote, trackRoot, windowsShellCommand,
+  milestoneTitle, opencodeVersionSupported, parseNumberSpec, readProcessTable, run, selectMilestones, splitFrontmatter, stoppedNote, trackCancel, windowsShellCommand,
 } from './run-milestones.mjs'
 
 // The current directory's repository: paths are shown relative to it.
@@ -114,20 +119,26 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --stall-minutes <n>           看门狗：多少分钟没有进展算卡住，默认 10
   --stall-cpu-seconds <n>       看门狗：这段时间内 CPU 增长低于多少秒算没有进展，默认 10
   --notify-config <文件>        邮件配置，默认 ~/.opencode-workflows/notify.env（不存在就不发邮件）
-  --fix-rounds <n>              评审需要处理时，最多几轮 Claude（默认 1；0 = 不交给 Claude，只发邮件）
-  --claude-timeout-minutes <n>  一轮 Claude 的时间上限，默认 60
-  --no-handover                 需要你处理时，不在终端里打开 Claude 会话
+  --fix-rounds <n>              评审需要处理时，最多几轮 OpenCode 兜底会话（默认 1；0 = 不交给兜底会话，只发邮件）
+  --fallback-timeout-minutes <n>  一轮兜底的时间上限，默认 ${DEFAULT_TIMEOUT_MINUTES}；旧名 --claude-timeout-minutes 仍可用
+  --fallback-model <provider/model>  兜底会话的模型（优先级见下）
+  --opencode-server <url>       兜底会话所在的 OpenCode 服务（默认：桌面端登记的后台服务）
+  --no-handover                 需要你处理时，不让会话整理交接摘要，会话保持无人值守时的权限
   --accept-decisions            评审通过但有「需人工决定」的问题时也算通过，不停下来
   --no-success-mail             全部通过时不发邮件（refine-and-run 用）
-  --continue-command <命令>     邮件和 Claude 告诉你处理好后运行的命令（默认重跑本命令）
+  --continue-command <命令>     邮件和兜底会话告诉你处理好后运行的命令（默认重跑本命令）
   --results-file <文件>         把每个规格的结果写成 JSON（refine-and-run 用）
   --dry-run                     只显示范围、模型和检查结果
   -h, --help                    显示本说明
 
 需要你处理时（运行失败、达到轮次上限仍有阻塞问题、或有「需人工决定」的问题）：
-先交给 Claude Code（claude -p）处理一轮——它只改范围内的文档，修好了就重新评审；
-真正要你决定的事它不替你决定，只整理出选项和推荐。还需要你时发邮件，并在终端里用
-Remote Control 打开那个 Claude 会话，电脑上直接接手，或在手机 Claude App → Code 里接手。
+先交给 OpenCode 兜底会话处理一轮——它只改范围内的文档，修好了就重新评审（新的 opencode 会话，
+从第 1 轮开始）；真正要你决定的事它不替你决定，只整理出选项和推荐。还需要你时，会话停止自动修改、
+整理出要你决定的问题，然后发邮件：写明会话标题、会话 ID、项目目录，在已配对的手机或电脑上打开
+同一个会话继续，处理好后按「处理好后继续」的命令重跑（会重新评审）。不需要终端一直开着。
+兜底会话：服务 --opencode-server（密码用 OPENCODE_PASSWORD）> OPENCODE_WORKFLOWS_SERVER > 桌面端登记的后台服务；
+模型 --fallback-model > OPENCODE_WORKFLOWS_FALLBACK_MODEL > .opencode/workflows.json 的 fallback.model >
+默认 gogogo/claude-opus-5-5。plan-editor、plan-reviewer 的模型不受影响。
 退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题，1 运行失败。
 
 批量（--only/--from/--to）：按编号顺序逐个评审，每个规格一次独立的
@@ -144,7 +155,8 @@ opencode 会话和一个记录目录，全部共用一个 --max-rounds 和一份
 export function parseArgs(argv) {
   const options = { spec: null, maxRounds: 5, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
-    fixRounds: 1, claudeTimeoutMinutes: 60, handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
+    fixRounds: 1, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackModel: null, opencodeServer: null, deprecated: [],
+    handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => {
@@ -162,7 +174,12 @@ export function parseArgs(argv) {
     else if (arg === '--stall-cpu-seconds') options.stallCpuSeconds = Number(value())
     else if (arg === '--notify-config') options.notifyConfig = resolve(value())
     else if (arg === '--fix-rounds') options.fixRounds = Number(value())
-    else if (arg === '--claude-timeout-minutes') options.claudeTimeoutMinutes = Number(value())
+    else if (arg === '--fallback-timeout-minutes') options.fallbackTimeoutMinutes = Number(value())
+    else if (arg === '--claude-timeout-minutes') {
+      options.fallbackTimeoutMinutes = Number(value())
+      options.deprecated.push('--claude-timeout-minutes 已改名为 --fallback-timeout-minutes（旧名仍然有效）')
+    } else if (arg === '--fallback-model') options.fallbackModel = value()
+    else if (arg === '--opencode-server') options.opencodeServer = value()
     else if (arg === '--no-handover') options.handover = false
     else if (arg === '--accept-decisions') options.acceptDecisions = true
     else if (arg === '--no-success-mail') options.successMail = false
@@ -198,8 +215,8 @@ export function parseArgs(argv) {
   if (options.only !== null) parseNumberSpec(options.only)
   if (options.from !== null && options.to !== null && Number(options.from) > Number(options.to)) throw new Error('--from 不能大于 --to')
   if (!Number.isInteger(options.fixRounds) || options.fixRounds < 0) throw new Error('--fix-rounds 需要非负整数')
-  for (const key of ['agentTimeoutHours', 'stallMinutes', 'stallCpuSeconds', 'claudeTimeoutMinutes']) {
-    if (!Number.isFinite(options[key]) || options[key] <= 0) throw new Error(`--${key} 需要正数`)
+  for (const key of ['agentTimeoutHours', 'stallMinutes', 'stallCpuSeconds', 'fallbackTimeoutMinutes']) {
+    if (!Number.isFinite(options[key]) || options[key] <= 0) throw new Error(`--${key.replace(/[A-Z]/gu, letter => `-${letter.toLowerCase()}`)} 需要正数`)
   }
   return options
 }
@@ -637,10 +654,10 @@ export const decisionCount = items => new Set(items.flatMap(item => item.text.ma
 export const ICONS = { approved: '✅', decisions: '❓', unresolved: '⚠️', failed: '❌' }
 
 export function mailFor({ title, spec, result, outcome, problems = [], reportFile = null, runDir = null, logFile, durationMs, rounds = [],
-  decisions: decisionItems = [], diffCommand = `git diff -- ${spec}`, tag = '', claudeRounds = [], session = null, handedOver = false,
-  stopReason = null, continueCommand = null, repo = null }) {
+  decisions: decisionItems = [], diffCommand = `git diff -- ${spec}`, tag = '', fallbackRounds = [], session = null, endpoint = null,
+  handedOver = null, noHandover = false, stopReason = null, continueCommand = null }) {
   const decisions = decisionCount(decisionItems)
-  const userActions = claudeRounds.at(-1)?.decision?.userActions ?? []
+  const userActions = fallbackRounds.at(-1)?.decision?.userActions ?? []
   const pending = result !== 'approved'
   const lines = [
     `里程碑：${title}（${spec}）`,
@@ -651,18 +668,18 @@ export function mailFor({ title, spec, result, outcome, problems = [], reportFil
     '',
     ...(problems.length ? ['运行检查发现的问题：', ...problems.map(problem => `- ${problem}`), ''] : []),
   ]
-  if (pending && claudeRounds.length) {
-    const cause = claudeRounds.at(-1).decision?.rootCause
+  if (pending && fallbackRounds.length) {
+    const cause = fallbackRounds.at(-1).decision?.rootCause
     if (cause) lines.push(`根因：${cause}`)
     lines.push('你需要做的：')
     if (userActions.length) userActions.forEach((item, index) => lines.push(`  ${index + 1}. ${item}`))
-    else lines.push('  看报告和下面 Claude 的记录处理，再按「处理好后继续」的命令接着跑。')
+    else lines.push('  看报告和下面兜底会话的记录处理，再按「处理好后继续」的命令接着跑。')
     lines.push('')
   }
   if (stopReason) lines.push(`说明：${stopReason}`, '')
-  if (claudeRounds.length) lines.push(pending ? 'Claude 已经做了：' : 'Claude 处理了什么：', ...claudeRoundLines(claudeRounds), '')
-  if (session) lines.push(...sessionLines({ session, handedOver, cwd: repo }), '')
-  if (pending && continueCommand) lines.push(`处理好后继续：${continueCommand}`, '')
+  if (fallbackRounds.length) lines.push(pending ? '兜底会话已经做了：' : '兜底会话处理了什么：', ...fallbackRoundLines(fallbackRounds), '')
+  if (session) lines.push(...sessionLines({ session, endpoint, handedOver, noHandover }), '')
+  if (pending && continueCommand) lines.push(`处理好后继续：${continueCommand}`, '  （会重新评审；只凭会话里的结论不会算通过）', '')
   lines.push(
     ...(reportFile ? [`改动说明：${reportFile}`, `查看改动：${diffCommand}`] : []),
     ...(runDir ? [`各轮记录：${runDir}`] : []),
@@ -670,13 +687,13 @@ export function mailFor({ title, spec, result, outcome, problems = [], reportFil
     '',
     '文档改动没有提交，复核后自行提交。',
   )
-  const fixed = !pending && claudeRounds.length ? '（Claude 处理后）' : ''
+  const fixed = !pending && fallbackRounds.length ? '（兜底处理后）' : ''
   return { subject: `${tag ? `${tag} ` : ''}${ICONS[result]} plan 评审 ${title}：${outcome}${fixed}`, text: lines.join('\n') }
 }
 
-// ---- Claude -----------------------------------------------------------------
+// ---- the fallback session ----------------------------------------------------
 
-// What Claude may answer after a run that needs the user.
+// What the session may answer after a run that needs the user.
 export const FIX_DECISIONS = ['rerun', 'give-up']
 const nextLabel = { rerun: 'rerun（重新评审）', 'give-up': 'give-up（交给你）' }
 
@@ -710,14 +727,14 @@ function runSection(context) {
   ]
 }
 
-// The prompt of the first round. Later rounds resume the same session and get
+// The prompt of the first round. Later rounds continue the same session and get
 // followUpPrompt() instead.
 export function fixPrompt(context) {
-  const { title, spec, repo, documents, round, maxRounds, continueCommand, machineNotes = [] } = context
+  const { title, spec, repo, documents, round, maxRounds, continueCommand, machineNotes = [], slot } = context
   return [
     `# Unattended plan review follow-up: ${title}`,
     '',
-    'You were started headless by `refine-plan` because the unattended review of a milestone plan did not end cleanly. Nobody is watching this session and nobody will answer questions. Investigate, fix what you safely can, then give your structured answer. The wrapper acts on `next` and emails your text fields to the user: write `rootCause`, `summary`, `actionsTaken` and `userActions` in Simplified Chinese, `rootCause` as one line.',
+    'You were started by `refine-plan` because the unattended review of a milestone plan did not end cleanly. This is a fallback session on the user\'s OpenCode service, with nobody watching. Investigate, fix what you safely can, then write your structured answer (see "Your answer"). The wrapper acts on `next` and emails your text fields to the user.',
     '',
     '## What happened',
     '',
@@ -737,23 +754,24 @@ export function fixPrompt(context) {
     '  - a 需人工决定 item is settled explicitly by a document the plan relies on (a requirement under `docs/requirements/`, `specs/00-conventions.md`, a decision the plan itself records), and you aligned the plan with it, citing the source in `actionsTaken`.',
     '- `give-up`: everything else, above all every real decision: what to build, trade-offs, product behavior, anything the plan records as the user\'s own decision. Never make such a decision yourself and never change a decision the plan records. Give up too when files outside the documents in scope were changed (name them, do not revert them) or when the same failure comes back. In `userActions` write one item per decision: the question, the options with their consequences, and your recommendation with the reason, so the user can answer from the email alone.',
     '',
-    `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, from this computer or the Claude app. Then help them decide, write each decision into the documents in scope where it belongs (so later reviews and the implementer see it), and finally tell them to run \`${continueCommand}\`: it reviews the plan again. Once they have settled every 需人工决定 item, tell them to add \`--accept-decisions\`, or the reviewer may flag the same decisions again and stop the run.`,
+    `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, from the paired phone or the desktop. Then help them decide, write each decision into the documents in scope where it belongs (so later reviews and the implementer see it), and finally tell them to run \`${continueCommand}\`: it reviews the plan again. Once they have settled every 需人工决定 item, tell them to add \`--accept-decisions\`, or the reviewer may flag the same decisions again and stop the run.`,
     '',
     '## Rules',
     '',
-    '- Change only the documents in scope. Never `docs/requirements/**`, never the review records under `.plan-refine-logs/` (they are the evidence), never code. The wrapper compares the working tree before and after your round and stops if anything else changed.',
+    '- Change only the documents in scope (and your answer file). Never `docs/requirements/**`, never the review records under `.plan-refine-logs/` (they are the evidence), never code. Edits elsewhere are denied, and the wrapper compares the working tree before and after your round and stops if anything else changed.',
     '- Never `git commit`, `push`, `reset`, `checkout`/`restore`, `stash` or `clean`, and never discard uncommitted changes.',
-    '- Do not run opencode, `refine-plan` or `run-milestones`: the wrapper re-runs the review.',
     '- Do not weaken the plan to get it approved: do not drop acceptance commands, requirements or scope the reviewer asked for, and do not blur a gap with vague wording.',
     '- Keep the `## 验收命令` section parseable: one ```bash block, one complete command per line.',
     '- Read big logs with grep/tail, not whole. Never copy secrets into files or into your answer.',
     '',
+    SESSION_NOTE,
     ...(machineNotes.length > 0 ? ['## Known facts about this machine', '', ...machineNotes.map(note => `- ${note}`), ''] : []),
+    answerSection({ file: slot.file, nonce: slot.nonce, nexts: FIX_DECISIONS }),
   ].join('\n')
 }
 
 export function followUpPrompt(context) {
-  const { round, maxRounds, rerunCommand } = context
+  const { round, maxRounds, rerunCommand, slot } = context
   return [
     `# Round ${round} of ${maxRounds}: the re-run did not end cleanly either`,
     '',
@@ -761,15 +779,17 @@ export function followUpPrompt(context) {
     '',
     ...runSection(context),
     '',
-    'Same job, rules, machine facts and answer format as before. If this is the same problem and you cannot settle it for good, choose `give-up` and tell the user exactly what to do.',
+    'Same job, rules and machine facts as before. If this is the same problem and you cannot settle it for good, choose `give-up` and tell the user exactly what to do. This round answers in a new file with a new nonce:',
     '',
+    answerSection({ file: slot.file, nonce: slot.nonce, nexts: FIX_DECISIONS }),
   ].join('\n')
 }
 
-export function claudeRoundLines(rounds) {
+export function fallbackRoundLines(rounds) {
   const lines = []
   for (const round of rounds) {
     lines.push(`  第 ${round.number} 轮 · ${round.decision ? nextLabel[round.decision.next] : '没有结论'} · ${formatDuration(round.durationMs)}`)
+    if (round.sessionId) lines.push(`    会话：${round.sessionId}`)
     if (round.error) lines.push(`    错误：${round.error}`)
     if (round.decision) {
       lines.push(`    根因：${round.decision.rootCause}`, `    经过：${round.decision.summary}`)
@@ -781,65 +801,83 @@ export function claudeRoundLines(rounds) {
 }
 
 // Appended to the final refine-report.md: the report covers the last run only,
-// whose baseline already holds Claude's edits.
-export function claudeReportSection(rounds, earlierRuns) {
+// whose baseline already holds the session's edits.
+export function fallbackReportSection(rounds, earlierRuns, session = null) {
   return [
-    '## 无人值守 Claude 的处理',
+    '## 无人值守兜底会话的处理',
     '',
-    `评审没有顺利结束，Claude Code 处理了 ${rounds.length} 轮。上面的各轮评审和 diff 只是最后一次运行的；之前的运行记录：${earlierRuns.length ? earlierRuns.map(dir => `\`${dir}\``).join('、') : '无'}（第一次运行的 \`baseline/\` 是评审前的原文）。`,
+    `评审没有顺利结束，OpenCode 兜底会话${session ? `（${session.id}）` : ''}处理了 ${rounds.length} 轮。上面的各轮评审和 diff 只是最后一次运行的；之前的运行记录：${earlierRuns.length ? earlierRuns.map(dir => `\`${dir}\``).join('、') : '无'}（第一次运行的 \`baseline/\` 是评审前的原文）。`,
     '',
     '```text',
-    ...claudeRoundLines(rounds).map(line => line.slice(2)),
+    ...fallbackRoundLines(rounds).map(line => line.slice(2)),
     '```',
     '',
   ].join('\n')
 }
 
-// One spec: run the review, and while it needs the user let Claude settle what
-// it can and run the review again. Side effects go through `deps`, so the tests
-// drive this with fakes:
+// One spec: run the review, and while it needs the user let the fallback
+// session settle what it can and run the review again. Side effects go
+// through `deps`, so the tests drive this with fakes:
 //   refineOnce()            one unattended run, the result refineOnce() below returns
 //   context(result)         the prompt facts of that result
-//   runClaude({ prompt, sessionId, resume, name })   one headless round
-//   snapshot(), stray(before, after)   files Claude changed outside the documents in scope
-//   claudeProblem, label, uuid(), now(), log(text)
+//   fallbackProblem         why there is no fallback (no service, no model), or null
+//   decisionSlot(round)     { file, nonce } of that round's answer
+//   runFallback({ prompt, session, slot, round })   one round: runRound()'s result
+//   handover(session)       handover()'s result, once the session has stopped
+//   snapshot(), stray(before, after)   files the session changed outside the documents in scope
+//   head()                  HEAD of the plan's repository
+//   label, now(), log(text)
 export async function refineSpec(options, deps) {
   let result = await deps.refineOnce()
-  const claudeRounds = []
+  const fallbackRounds = []
   const earlierRuns = []
   let session = null
   let stopReason = null
   for (let kind = pendingKind(result, options.acceptDecisions); kind; kind = pendingKind(result, options.acceptDecisions)) {
-    if (claudeRounds.length >= options.fixRounds) {
-      if (options.fixRounds > 0) stopReason = `Claude 处理 ${claudeRounds.length} 轮后仍然需要你处理。`
+    if (fallbackRounds.length >= options.fixRounds) {
+      if (options.fixRounds > 0) stopReason = `兜底会话处理 ${fallbackRounds.length} 轮后仍然需要你处理。`
       break
     }
-    if (deps.claudeProblem) { stopReason = `没有让 Claude 处理：${deps.claudeProblem}`; break }
-    session ??= { id: deps.uuid(), title: `${deps.label} plan 待处理`, started: false }
-    const context = { ...deps.context(result), kind, round: claudeRounds.length + 1, maxRounds: options.fixRounds }
+    if (deps.fallbackProblem) { stopReason = `没有交给 OpenCode 兜底会话：${deps.fallbackProblem}`; break }
+    const round = fallbackRounds.length + 1
+    const slot = deps.decisionSlot(round)
+    const context = { ...deps.context(result), kind, round, maxRounds: options.fixRounds, slot }
     const before = deps.snapshot()
+    const head = deps.head()
     const startedAt = deps.now()
-    deps.log(`\n→ 评审需要处理（${kind}），交给 Claude（第 ${context.round}/${options.fixRounds} 轮，会话 ${session.id}）……\n`)
-    const answer = await deps.runClaude({
-      prompt: session.started ? followUpPrompt(context) : fixPrompt(context),
-      sessionId: session.id, resume: session.started, name: `${deps.label} plan 自动处理`,
-    })
-    session.started ||= Boolean(answer.started)
-    if (answer.sessionId) session.id = answer.sessionId
-    claudeRounds.push({ number: context.round, kind, durationMs: deps.now() - startedAt, decision: answer.decision ?? null, error: answer.error ?? null, logFile: answer.logFile ?? null })
-    if (answer.error) { stopReason = `Claude 没有给出可用的结论：${answer.error}`; break }
+    deps.log(`\n→ 评审需要处理（${kind}），交给 OpenCode 兜底会话（第 ${round}/${options.fixRounds} 轮${session ? `，继续会话 ${session.id}` : '，新会话'}）……\n`)
+    const answer = await deps.runFallback({ prompt: session ? followUpPrompt(context) : fixPrompt(context), session, slot, round })
+    if (answer.session) session = answer.session
+    if (session) session.stopped = answer.stopped !== false
+    fallbackRounds.push({ number: round, kind, durationMs: deps.now() - startedAt, sessionId: session?.id ?? null,
+      decision: answer.decision ?? null, error: answer.error ?? null, logFile: answer.logFile ?? null })
+    if (answer.stopped === false) { stopReason = `兜底会话没能确认已停止，没有重新评审：${answer.error ?? answer.stopDetail ?? ''}`; break }
+    if (deps.head() !== head) { stopReason = '兜底会话不允许提交，但这一轮里 HEAD 变了，没有重新评审；请先检查这些提交。'; break }
+    if (answer.error) { stopReason = `兜底会话没有给出可用的结论：${answer.error}`; break }
     const stray = deps.stray(before, deps.snapshot())
-    if (stray.length) { stopReason = `Claude 改动了范围以外的文件：${stray.join('、')}，没有重新评审。`; break }
+    if (stray.length) { stopReason = `兜底会话改动了范围以外的文件：${stray.join('、')}，没有重新评审。`; break }
     if (answer.decision.next === 'give-up') break
     if (result.runDir) earlierRuns.push(result.runDir)
-    deps.log('\n→ Claude 结论：rerun，重新评审……\n')
+    deps.log('\n→ 兜底会话的结论：rerun，重新评审……\n')
     result = await deps.refineOnce()
   }
   const kind = pendingKind(result, options.acceptDecisions)
+  // The summary comes only once the automatic work has stopped, so nothing
+  // writes files while the user takes over.
+  let handedOver = null
+  if (kind && session && session.stopped !== false && options.handover) {
+    deps.log(`\n→ 兜底会话 ${session.id} 已停止自动修改，请它整理要你决定的问题……\n`)
+    handedOver = await deps.handover(session)
+    if (handedOver?.title) session.title = handedOver.title
+    if (handedOver?.stopped === false) {
+      session.stopped = false
+      stopReason = [stopReason, `交接摘要那一轮没能确认已停止，兜底会话 ${session.id} 可能还在运行。`].filter(Boolean).join(' ')
+    }
+  }
   return {
     ...result, result: kind ?? 'approved',
     outcome: kind === 'decisions' ? `${result.outcome}，${decisionCount(result.decisions)} 个问题需要你决定` : result.outcome,
-    claudeRounds, earlierRuns, stopReason, session: session?.started ? session : null,
+    fallbackRounds, earlierRuns, stopReason, session, handedOver, noHandover: Boolean(session) && !options.handover,
   }
 }
 
@@ -954,7 +992,7 @@ async function refineOnce(options, prepared) {
     outcome: finished ? finished.outcome : '运行没有正常完成，没有评审记录',
     problems, reportFile: finished ? `${shown}/${REPORT_FILE}` : null, runDir: runDirs[0] ? inRepo(runDirs[0]) : null,
     logFile: inRepo(logFile), durationMs: Date.now() - started, rounds: finished?.rounds ?? [], decisions: finished?.decisions ?? [],
-    // For Claude, who works in the plan's repository.
+    // For the fallback session, which works in the plan's repository.
     paths: { logFile, runDir: runDirs[0] ?? null, reportFile: finished ? join(repo, spec, REPORT_FILE) : null },
     diffCommand: repo === realpathSync.native(root) ? `git diff -- ${spec}` : `git -C ${relative(realpathSync.native(root), repo).split(sep).join('/')} diff -- ${spec}`,
   }
@@ -968,7 +1006,43 @@ export const worstResult = results => ['failed', 'unresolved', 'decisions'].find
 // The exit code of a run: 0 approved, 4 decisions pending, 3 unresolved, 1 failed.
 export const EXIT_CODES = { approved: 0, decisions: 4, unresolved: 3, failed: 1 }
 
-export function batchMail(results, tag) {
+// A spec that has no review of its own in this run: it could not be prepared,
+// or the batch stopped before it. Counts as failed.
+const notReviewed = (label, outcome) => ({
+  label, shown: label, title: label, result: 'failed', outcome, problems: [outcome], reportFile: null, runDir: null, logFile: null,
+  durationMs: 0, rounds: [], decisions: [], diffCommand: null, fallbackRounds: [], session: null,
+})
+
+// The specs one after another (`refineOne(entry)` reviews one). A fallback
+// session whose stop could not be confirmed may still be writing files, so no
+// later spec is reviewed: the results so far are kept, the rest are recorded
+// as not reviewed, and the batch is not a success.
+// Resolves { results, halted: { label, session } | null }.
+export async function refineEntries(entries, { refineOne, log = () => {} }) {
+  const results = []
+  let halted = null
+  for (const entry of entries) {
+    const label = entry.target.label
+    if (halted) {
+      results.push(notReviewed(label, `未评审：批量评审已中止（${halted.label} 的兜底会话 ${halted.session.id} 没能确认已停止）`))
+      continue
+    }
+    if (entry.error) {
+      log(`✗ ${label}：${entry.error}\n\n`)
+      results.push(notReviewed(label, `准备失败：${entry.error}`))
+      continue
+    }
+    const result = await refineOne(entry)
+    results.push(result)
+    if (result.session?.stopped === false) {
+      halted = { label, session: result.session }
+      log(`\n■ ${label} 的兜底会话 ${result.session.id} 没能确认已停止，可能还在运行：中止批量评审，后面的规格不再评审。先在 OpenCode 里停止这个会话。\n`)
+    }
+  }
+  return { results, halted }
+}
+
+export function batchMail(results, tag, halted = null) {
   const icon = ICONS
   const counts = { approved: 0, decisions: 0, unresolved: 0, failed: 0 }
   for (const result of results) counts[result.result] += 1
@@ -984,6 +1058,7 @@ export function batchMail(results, tag) {
     subject: `${tag ? `${tag} ` : ''}${icon[overall]} plan 评审 ${results.length} 个：${parts.join('、')}`,
     text: [
       `批量评审 ${results.length} 个规格：${parts.join('、')}`,
+      ...(halted ? [`■ 批量评审已中止：${halted.label} 的兜底会话 ${halted.session.id} 没能确认已停止，可能还在运行；先在 OpenCode 里停止它，后面的规格没有评审。`] : []),
       `总用时：${formatDuration(totalMs)}`,
       ...(decisions ? [`需要你决定的问题：${decisions} 个（见各自的 refine-report.md）`] : []),
       '',
@@ -991,12 +1066,17 @@ export function batchMail(results, tag) {
         `${icon[result.result]} ${result.shown}：${result.outcome}`,
         ...(result.problems ?? []).map(problem => `    - ${problem}`),
         ...(result.reportFile ? [`    改动说明：${result.reportFile}`] : []),
-        ...(result.claudeRounds?.length ? [`    Claude 处理 ${result.claudeRounds.length} 轮：${result.claudeRounds.at(-1).decision?.rootCause ?? result.claudeRounds.at(-1).error}`] : []),
-        ...(result.result !== 'approved' && result.claudeRounds?.at(-1)?.decision?.userActions.length
-          ? result.claudeRounds.at(-1).decision.userActions.map(item => `    → ${item}`) : []),
-        ...(result.session ? [`    接管：claude --resume ${result.session.id} --remote-control "${result.session.title}"（在 ${result.repo}）`] : []),
+        ...(result.fallbackRounds?.length ? [`    兜底会话处理 ${result.fallbackRounds.length} 轮：${result.fallbackRounds.at(-1).decision?.rootCause ?? result.fallbackRounds.at(-1).error}`] : []),
+        ...(result.result !== 'approved' && result.fallbackRounds?.at(-1)?.decision?.userActions.length
+          ? result.fallbackRounds.at(-1).decision.userActions.map(item => `    → ${item}`) : []),
+        ...(result.result !== 'approved' && result.session
+          ? [`    接管：OpenCode 会话「${result.session.title}」，会话 ID ${result.session.id}，项目 ${result.session.directory}${result.session.stopped === false ? '（⚠ 没能确认它已停止，先在 OpenCode 里停止它）' : ''}`]
+          : []),
       ]),
       '',
+      ...(results.some(result => result.result !== 'approved' && result.session)
+        ? ['在已配对的手机 OpenCode App 或电脑上的 OpenCode 打开对应项目，在会话列表里按标题找；终端里也可以 opencode --session <会话 ID> <项目目录>。', '']
+        : []),
       '文档改动没有提交，复核后自行提交。',
     ].join('\n'),
   }
@@ -1096,42 +1176,48 @@ async function main() {
     process.stderr.write(`${stoppedNote(survivors)}文档的改动保留在工作区；评审前的原文和各轮记录在 ${LOGS}/ 下这次的记录目录里。\n`)
   })
 
-  // Claude settles what it can when a review needs the user; checked once, up front.
-  const claudeProblem = options.fixRounds > 0 ? checkClaude() : null
-  if (claudeProblem) process.stderr.write(`⚠ ${claudeProblem}。评审需要处理时无法交给 Claude。\n`)
-
-  const results = []
-  for (const entry of entries) {
-    if (entry.error) {
-      process.stdout.write(`✗ ${entry.target.label}：${entry.error}\n\n`)
-      results.push({ label: entry.target.label, shown: entry.target.label, title: entry.target.label, result: 'failed',
-        outcome: `准备失败：${entry.error}`, problems: [`准备失败：${entry.error}`], reportFile: null, runDir: null, logFile: null,
-        durationMs: 0, rounds: [], decisions: [], diffCommand: null, claudeRounds: [], session: null })
-      continue
+  // The fallback's service and model, checked once, up front: a problem only
+  // means a review that needs the user goes straight to the mail.
+  let fallback = { problem: '已关闭（--fix-rounds 0）' }
+  for (const note of options.deprecated) process.stderr.write(`⚠ ${note}\n`)
+  if (options.fixRounds > 0) {
+    try {
+      const settings = fallbackSettings({ flags: { model: options.fallbackModel, server: options.opencodeServer }, config: loadConfig(root) })
+      fallback = await prepareFallback({ settings, directory: realpathSync.native(root) })
+      if (!fallback.problem) process.stdout.write(`兜底会话：${serverLabel(fallback.endpoint)}；模型 ${modelLabel(settings.model)}（${settings.modelSource}）\n`)
+    } catch (error) {
+      fallback = { problem: error.message }
     }
-    const result = await refineSpec(options, specDeps(options, entry.prepared, claudeProblem))
-    if (result.claudeRounds.length && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
-      appendFileSync(result.paths.reportFile, `\n${claudeReportSection(result.claudeRounds, result.earlierRuns)}`)
-    }
-    // Now, before the next spec's review can change a shared --also document.
-    const hashes = documentHashes([...entry.prepared.documents, `${result.spec}/${REPORT_FILE}`], result.repo)
-    results.push({ ...result, label: entry.target.label, hashes, continueCommand: options.continueCommand ?? refineCommand(options, result.shown) })
+    if (fallback.problem) process.stderr.write(`⚠ ${fallback.problem}。评审需要处理时无法交给兜底会话。\n`)
   }
+  const run = newRunId()
+
+  const { results, halted } = await refineEntries(entries, {
+    log: text => process.stdout.write(text),
+    refineOne: async entry => {
+      const result = await refineSpec(options, specDeps(options, entry.prepared, fallback, run))
+      if (result.fallbackRounds.length && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
+        appendFileSync(result.paths.reportFile, `\n${fallbackReportSection(result.fallbackRounds, result.earlierRuns, result.session)}`)
+      }
+      // Now, before the next spec's review can change a shared --also document.
+      const hashes = documentHashes([...entry.prepared.documents, `${result.spec}/${REPORT_FILE}`], result.repo)
+      return { ...result, label: entry.target.label, hashes, continueCommand: options.continueCommand ?? refineCommand(options, result.shown) }
+    },
+  })
   if (options.resultsFile) writeFileSync(options.resultsFile, `${JSON.stringify(resultsRecord(results), null, 2)}\n`)
 
-  // The first session that waits for the user is reopened here, after the mail.
-  const takeover = options.handover && canHandover() ? results.find(result => result.result !== 'approved' && result.session) ?? null : null
   // One reviewed spec gets the plain single-run mail, however it was selected;
-  // only a real batch sends the summary.
+  // only a real batch sends the summary. Every session that waits for the user
+  // has stopped and summed up by now (refineSpec), so the mail is the last step.
   const single = results[0]
   const mail = results.length > 1
-    ? batchMail(results, `[${loadConfig(root).name}]`)
+    ? batchMail(results, `[${loadConfig(root).name}]`, halted)
     : mailFor({ title: single.title, spec: single.shown, result: single.result, outcome: single.outcome,
       problems: single.problems, reportFile: single.reportFile, runDir: single.runDir, logFile: single.logFile,
       durationMs: single.durationMs, rounds: single.rounds, decisions: single.decisions,
-      tag: `[${loadConfig(single.repo ?? root).name}]`, diffCommand: single.diffCommand, claudeRounds: single.claudeRounds,
-      session: single.result === 'approved' ? null : single.session, handedOver: takeover === single, stopReason: single.stopReason,
-      continueCommand: single.continueCommand, repo: single.repo })
+      tag: `[${loadConfig(single.repo ?? root).name}]`, diffCommand: single.diffCommand, fallbackRounds: single.fallbackRounds,
+      session: single.result === 'approved' ? null : single.session, endpoint: fallback.endpoint ?? null, handedOver: single.handedOver,
+      noHandover: single.noHandover, stopReason: single.stopReason, continueCommand: single.continueCommand })
   process.stdout.write(`\n${mail.subject}\n\n${mail.text}\n`)
   const overall = worstResult(results)
   if (overall === 'approved' && !options.successMail) process.stdout.write('（全部通过，按 --no-success-mail 不发邮件。）\n')
@@ -1142,11 +1228,6 @@ async function main() {
     } catch (error) {
       process.stderr.write(`⚠ 邮件发送失败：${error.message}\n`)
     }
-  }
-  if (takeover) {
-    // The session owns the terminal now: Ctrl+C is Claude's.
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) { process.removeAllListeners(signal); process.on(signal, () => {}) }
-    await handover(takeover.session, takeover.repo)
   }
   process.exit(EXIT_CODES[overall])
 }
@@ -1165,28 +1246,75 @@ export function refineCommand(options, shown) {
   return ['refine-plan', shown, ...(options.maxRounds !== 5 ? ['--max-rounds', String(options.maxRounds)] : []), ...options.also.flatMap(path => ['--also', path])].join(' ')
 }
 
-// The real side effects of refineSpec() for one prepared spec.
-function specDeps(options, prepared, claudeProblem) {
+// The real side effects of refineSpec() for one prepared spec. The session
+// works in the plan's repository and may edit only the documents in scope and
+// its answer files; the answers of this run and spec have a directory of their own.
+function specDeps(options, prepared, fallback, run) {
   const { repo, spec, shown, documents, title } = prepared
-  let machineNotes = []
-  try { machineNotes = loadConfig(repo).machineNotes } catch { /* a broken file must not hide the review */ }
+  let repoConfig = { name: basename(repo), machineNotes: [], requiredEnv: {} }
+  try { repoConfig = loadConfig(repo) } catch { /* a broken file must not hide the review */ }
   const number = /^(\d+)-/u.exec(basename(spec))?.[1]
+  const label = number ? `M${Number(number)}` : basename(spec)
   const rerunCommand = refineCommand(options, shown)
+  const continueCommand = options.continueCommand ?? rerunCommand
+  const answerDir = join(repo, LOGS, 'fallback', run, basename(spec))
+  const { endpoint = null, api = null, settings = null } = fallback
+  const stamp = () => new Date().toISOString().replace(/[:.]/gu, '-')
+  const git = args => spawnSync('git', args, { cwd: repo, encoding: 'utf8', windowsHide: true })
   return {
-    claudeProblem, label: number ? `M${Number(number)}` : basename(spec),
+    fallbackProblem: fallback.problem ?? null, label,
     refineOnce: () => refineOnce(options, prepared),
     context: result => ({
       title, spec, repo, documents, outcome: result.outcome, problems: result.problems,
       reportFile: result.paths?.reportFile ?? null, runDir: result.paths?.runDir ?? null, logFile: result.paths?.logFile ?? '(none)',
-      continueCommand: options.continueCommand ?? rerunCommand, rerunCommand, machineNotes,
+      continueCommand, rerunCommand, machineNotes: repoConfig.machineNotes,
     }),
-    runClaude: ({ prompt, sessionId, resume, name }) => runClaude({
-      prompt, sessionId, resume, name, cwd: repo, nexts: FIX_DECISIONS, onChild: trackRoot, timeoutMs: options.claudeTimeoutMinutes * 60_000,
-      logFile: join(repo, LOGS, `claude-${basename(spec)}-${new Date().toISOString().replace(/[:.]/gu, '-')}.log`),
-    }),
+    decisionSlot: round => decisionSlot(answerDir, round),
+    runFallback: async ({ prompt, session, slot }) => {
+      const controller = new AbortController()
+      const promise = runRound({
+        api, session, prompt, slot, nexts: FIX_DECISIONS, timeoutMs: options.fallbackTimeoutMinutes * 60_000, signal: controller.signal,
+        logFile: join(repo, LOGS, `fallback-${basename(spec)}-${stamp()}.log`),
+        create: {
+          title: sessionTitle({ repo: repoConfig.name, label, purpose: 'plan 评审兜底' }),
+          directory: repo, model: settings.model, agent: settings.agent,
+          metadata: { source: 'opencode-workflows', command: 'refine-plan', run, spec: shown },
+          permissions: unattendedRules({ directory: repo, editable: documents, answerDir }),
+          environment: sessionEnvironment(Object.keys(repoConfig.requiredEnv), process.env),
+        },
+        onSession: created => recordSession(join(repo, LOGS, 'fallback-sessions.jsonl'), {
+          command: 'refine-plan', run, spec: shown, sessionId: created.id, title: created.title, directory: created.directory,
+          server: endpoint.url, model: modelLabel(settings.model),
+        }),
+      })
+      // Ctrl+C: cancel this session's execution through the service before
+      // exiting; the main flow then never resumes (the handler exits).
+      const untrack = trackCancel(async () => {
+        controller.abort()
+        const result = await promise
+        if (result.session) {
+          process.stderr.write(`${result.stopped ? '已取消' : '⚠ 没能确认已取消'}兜底会话 ${result.session.id} 的自动执行（会话保留）：${result.stopDetail ?? ''}\n`)
+        }
+      })
+      const result = await promise
+      untrack()
+      return controller.signal.aborted ? new Promise(() => {}) : result
+    },
+    handover: async session => {
+      const controller = new AbortController()
+      const promise = handover({
+        api, session, continueCommand, rules: humanRules({ directory: repo, editable: documents }), signal: controller.signal,
+        timeoutMs: Math.min(10, options.fallbackTimeoutMinutes) * 60_000,
+        logFile: join(repo, LOGS, `fallback-handover-${basename(spec)}-${stamp()}.log`),
+      })
+      const untrack = trackCancel(async () => { controller.abort(); await promise })
+      const result = await promise
+      untrack()
+      return controller.signal.aborted ? new Promise(() => {}) : result
+    },
     snapshot: () => worktreeSnapshot(repo),
     stray: (before, after) => strayChanges(before, after, documents, spec),
-    uuid: () => randomUUID(),
+    head: () => git(['rev-parse', 'HEAD']).stdout?.trim() ?? null,
     now: () => Date.now(),
     log: text => process.stdout.write(text),
   }

@@ -5,9 +5,10 @@
 // scripts/pipelines by default, see config.mjs); nothing here is specific to one
 // batch of milestones.
 //
-// Each stage is one `run-milestones-auto --only <range>` run (failures are
-// still fixed by Claude and mailed as before). The gate follows when the stage
-// succeeded:
+// Each stage is one `run-milestones-auto --only <range>` run (its failures go
+// to run-milestones-auto's OpenCode fallback session and are mailed as there).
+// The security gate below still runs on Claude Code. The gate follows when the
+// stage succeeded:
 //   1. `claude -p` reviews the stage's diff (base..HEAD in the stage's
 //      repository) as an attacker against the pipeline's checklist, fixes
 //      high/medium findings in the working tree and answers with a structured
@@ -62,13 +63,14 @@ export const USAGE = `用法：run-gated-stages --pipeline <名称> [--stages a,
 本脚本的参数：
   --pipeline <名称|文件>  流水线（必填）
   --stages <a,b>          只跑这些阶段（按流水线里的顺序）；不写时跑标了 default 的阶段
-  --gate-rounds <n>       安全评审最多几轮（默认 3；每轮都是新的 Claude 会话）
+  --gate-rounds <n>       安全评审最多几轮（默认 3；每轮都是新的 Claude Code 会话：安全评审仍用 Claude Code）
   --skip-gate             不做安全评审
   --skip-check            不做收尾检查
   --notify-config <文件>  邮件配置（默认 ~/.opencode-workflows/notify.env）
   --dry-run               只打印计划
   -h, --help              显示本说明
-其余参数（--fix-rounds、--allow-dirty、--agent-timeout-hours……）原样传给 run-milestones-auto；
+其余参数（--fix-rounds、--fallback-model、--fallback-timeout-minutes、--opencode-server、--allow-dirty、
+--agent-timeout-hours……）原样传给 run-milestones-auto，阶段失败时由它交给 OpenCode 兜底会话；
 --only/--from/--to/--resume/--review 由阶段决定，不能传。
 `
 

@@ -12,10 +12,15 @@
 //     "requiredEnv": {                    // variables a milestone run needs, with a hint for each
 //       "HARNESS_TEST_MONGODB_URI": "本机 MongoDB 的管理员连接串，见 specs/00-conventions.md 3.2"
 //     },
-//     "protectedDocs": ["docs/BUSINESS-API.md"],   // never edited by the unattended Claude fixer,
+//     "protectedDocs": ["docs/BUSINESS-API.md"],   // never edited by the unattended fallback session,
 //                                                  // besides specs/**/plan.md and specs/00-conventions.md
-//     "machineNotes": ["…"],              // facts about this machine for the unattended Claude fixer
-//     "pipelinesDir": "scripts/pipelines" // where run-gated-stages finds <name>.json
+//     "machineNotes": ["…"],              // facts about this machine for the unattended fallback session
+//     "pipelinesDir": "scripts/pipelines", // where run-gated-stages finds <name>.json
+//     "fallback": {                       // the OpenCode fallback session (fallback.mjs)
+//       "model": "gogogo/claude-opus-5-5", // provider/model[#variant]; --fallback-model and
+//                                          // OPENCODE_WORKFLOWS_FALLBACK_MODEL take precedence
+//       "agent": "build"                  // optional; default: the server's default agent
+//     }
 //   }
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -49,6 +54,14 @@ export function loadConfig(repo) {
     || !Object.values(raw.requiredEnv).every(hint => typeof hint === 'string'))) problems.push('requiredEnv 必须是 { 变量名: 说明 }')
   for (const key of ['protectedDocs', 'machineNotes']) if (raw[key] !== undefined && !STRING_LIST(raw[key])) problems.push(`${key} 必须是字符串数组`)
   if (raw.pipelinesDir !== undefined && typeof raw.pipelinesDir !== 'string') problems.push('pipelinesDir 必须是字符串')
+  const fallback = raw.fallback ?? {}
+  if (fallback === null || typeof fallback !== 'object' || Array.isArray(fallback)) problems.push('fallback 必须是对象')
+  else {
+    if (fallback.model !== undefined && (typeof fallback.model !== 'string' || !MODEL_REF.test(fallback.model))) problems.push('fallback.model 必须写成 provider/model（可带 #variant）')
+    if (fallback.agent !== undefined && (typeof fallback.agent !== 'string' || fallback.agent.trim() === '')) problems.push('fallback.agent 必须是非空字符串')
+    const unknown = Object.keys(fallback).filter(key => key !== 'model' && key !== 'agent')
+    if (unknown.length) problems.push(`fallback 只认 model、agent（多出：${unknown.join('、')}）`)
+  }
   if (problems.length > 0) throw new Error(`${file} 有误：${problems.join('；')}`)
   return {
     file,
@@ -58,8 +71,12 @@ export function loadConfig(repo) {
     protectedDocs: raw.protectedDocs ?? [],
     machineNotes: raw.machineNotes ?? [],
     pipelinesDir: join(repo, raw.pipelinesDir ?? join('scripts', 'pipelines')),
+    fallback: { model: fallback.model ?? null, agent: fallback.agent ?? null },
   }
 }
+
+// provider/model[#variant], as `opencode run --model` takes it.
+export const MODEL_REF = /^[^/\s#]+\/[^\s#]+(?:#[^\s#]+)?$/u
 
 // The required variables that are not set, as "NAME（hint）" lines.
 export function missingEnv(config, env = process.env) {

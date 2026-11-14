@@ -29,3 +29,16 @@ test('the reopened session starts by asking for what the user has to decide', ()
   assert.deepEqual(args, ['--resume', 's-1', '--remote-control', 'M35 plan 待处理', HANDOVER_PROMPT])
   assert.match(HANDOVER_PROMPT, /需要我决定或处理的问题/u)
 })
+
+// Moved here from run-milestones-auto's tests when its fallback became an OpenCode session.
+test('Claude output: structured decision, errors and malformed answers', () => {
+  const nexts = ['accept', 'review', 'resume', 'give-up']
+  const decision = { next: 'review', rootCause: '根因', summary: '经过', actionsTaken: ['做了'], userActions: [] }
+  const ok = { type: 'result', subtype: 'success', is_error: false, session_id: 's-9', total_cost_usd: 0.5, structured_output: decision }
+  assert.deepEqual(parseClaudeOutput(`${JSON.stringify(ok)}\n`, nexts), { sessionId: 's-9', costUsd: 0.5, decision })
+  assert.deepEqual(parseClaudeOutput(`warning: something\n${JSON.stringify(ok)}`, nexts).decision, decision)
+  assert.match(parseClaudeOutput(JSON.stringify({ ...ok, subtype: 'error_max_structured_output_retries', is_error: true }), nexts).error, /error_max_structured_output_retries/u)
+  assert.match(parseClaudeOutput(JSON.stringify({ ...ok, structured_output: { ...decision, userActions: 'x' } }), nexts).error, /userActions/u)
+  assert.match(parseClaudeOutput(JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' }), nexts).error, /^Claude 报错：Not logged in/u)
+  assert.match(parseClaudeOutput('not json', nexts).error, /没有输出可解析的 JSON/u)
+})

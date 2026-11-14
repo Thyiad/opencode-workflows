@@ -1,7 +1,10 @@
-// Headless Claude Code for the unattended commands: find the CLI, run one
-// `claude -p` round with a structured answer, and hand a session over to the
-// user with Remote Control. run-milestones-auto.mjs fixes failed milestones
-// with it, refine-plan.mjs failed plan reviews.
+// Headless Claude Code: find the CLI, run one `claude -p` round with a
+// structured answer, and hand a session over to the user with Remote Control.
+// run-gated-stages.mjs's security review still finds and checks the CLI here
+// (resolveClaudeBin, claudeVersionSupported). The failure fallback of
+// refine-plan.mjs and run-milestones-auto.mjs moved to an OpenCode session
+// (fallback.mjs); the round and handover helpers below are kept unchanged for
+// whoever imports them.
 //
 // Claude: the `claude` CLI, Claude Code 2.1.259 or later (--permission-prompts),
 // logged in; handing over needs a claude.ai subscription login (Remote Control

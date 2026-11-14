@@ -7,11 +7,12 @@ import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
-  EXIT_CODES, acceptanceCheck, auditRun, baselineDiff, batchMail, blockingIssueIds, changedPaths, checkRound, claudeReportSection, collectDecisions, diffStat,
+  EXIT_CODES, acceptanceCheck, auditRun, baselineDiff, batchMail, blockingIssueIds, changedPaths, checkRound, collectDecisions, diffStat,
   displaySpec, documentsInScope, fenced, finishRun, fixPrompt, followUpPrompt, locate, mailFor,
   outcomeOf, outsideScope, parseArgs, parseVerdict, pendingKind, readRounds, refinableSpecs, refineCommand, refineSpec, renderReport, repoPath, resultsRecord, runDirsSince,
-  reviewedRecord, section, startRun, worstResult, worktreeSnapshot,
+  fallbackReportSection, refineEntries, reviewedRecord, section, startRun, worstResult, worktreeSnapshot,
 } from '../src/refine-plan.mjs'
+import { startFakeOpenCode, writeAnswer } from './fake-opencode-server.mjs'
 import { repoRootOf } from '../src/config.mjs'
 import { splitFrontmatter } from '../src/run-milestones.mjs'
 
@@ -465,8 +466,8 @@ process.stdin.on('end', () => {
   const rounds = env.FAKE_OVER ? max + 1 : max
   for (let n = 1; n <= rounds; n += 1) {
     if (!env.FAKE_SKIP_CHECK) step('--check', run)
-    const fixedByClaude = require('node:fs').readFileSync(spec + '/plan.md', 'utf8').includes('CLAUDE FIXED')
-    const approve = fixedByClaude ? n === 1 : !env.FAKE_LIMIT && !env.FAKE_OVER && n === 2
+    const fixedByFallback = require('node:fs').readFileSync(spec + '/plan.md', 'utf8').includes('FALLBACK FIXED')
+    const approve = fixedByFallback ? n === 1 : !env.FAKE_LIMIT && !env.FAKE_OVER && n === 2
     const verdict = env.FAKE_BAD_VERDICT ? 'LGTM' : approve ? 'APPROVED' : 'CHANGES_REQUESTED'
     writeFileSync(run + '/round-' + n + '-review.md', verdict + '\\n\\n## 阻塞问题\\n\\n### R' + n + '-1：缺少说明\\n' + (approve ? '\\n## 非阻塞建议\\n\\n- 可以再短一点\\n' : ''))
     if (env.FAKE_FALLBACK) writeFileSync(run + '/round-' + n + '-reviewer', 'plan-reviewer-fallback\\n')
@@ -501,11 +502,15 @@ function fakeRepo() {
   return dir
 }
 
-// Never the real mail settings: a test must not send email.
+// Never the real mail settings: a test must not send email. Never the real
+// OpenCode service either: no registration (XDG_STATE_HOME is empty), and no
+// fallback settings from the user's shell; a test that wants a fallback names
+// its fake service.
 function runRefine(dir, args, env = {}) {
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^OPENCODE_(WORKFLOWS_|PASSWORD$|SERVER_PASSWORD$)/u.test(name)))
   return new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [REFINE_PLAN, ...args, '--notify-config', join(dir, 'no-mail.env')], {
-      cwd: dir, env: { ...process.env, OPENCODE_BIN: join(dir, 'fake-opencode'), FAKE_REFINE_PLAN: REFINE_PLAN, CLAUDE_BIN: join(dir, 'no-claude'), ...env },
+      cwd: dir, env: { ...inherited, OPENCODE_BIN: join(dir, 'fake-opencode'), FAKE_REFINE_PLAN: REFINE_PLAN, XDG_STATE_HOME: join(dir, '.no-state'), ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let output = ''
@@ -743,20 +748,26 @@ test('end to end: a placeholder refines its target spec', unix, async () => {
   }
 })
 
-// ---- Claude after a run that needs the user ---------------------------------
+// ---- the fallback session after a run that needs the user -------------------
 
-test('arguments: Claude rounds, handover, decisions, mail and the continue command', () => {
+test('arguments: fallback rounds, model, service, handover, decisions, mail and the continue command', () => {
   const defaults = parseArgs(['specs/35-foo'])
   assert.equal(defaults.fixRounds, 1)
-  assert.equal(defaults.claudeTimeoutMinutes, 60)
+  assert.equal(defaults.fallbackTimeoutMinutes, 60)
+  assert.equal(defaults.fallbackModel, null)
+  assert.equal(defaults.opencodeServer, null)
   assert.equal(defaults.handover, true)
   assert.equal(defaults.acceptDecisions, false)
   assert.equal(defaults.successMail, true)
   assert.equal(defaults.continueCommand, null)
-  const set = parseArgs(['specs/35-foo', '--fix-rounds', '0', '--claude-timeout-minutes', '5', '--no-handover', '--accept-decisions',
-    '--no-success-mail', '--continue-command', 'refine-and-run --only 35'])
-  assert.deepEqual([set.fixRounds, set.claudeTimeoutMinutes, set.handover, set.acceptDecisions, set.successMail, set.continueCommand],
-    [0, 5, false, true, false, 'refine-and-run --only 35'])
+  const set = parseArgs(['specs/35-foo', '--fix-rounds', '0', '--fallback-timeout-minutes', '5', '--no-handover', '--accept-decisions',
+    '--no-success-mail', '--continue-command', 'refine-and-run --only 35', '--fallback-model', 'gogogo/claude-opus-5-5', '--opencode-server', 'http://127.0.0.1:4096'])
+  assert.deepEqual([set.fixRounds, set.fallbackTimeoutMinutes, set.handover, set.acceptDecisions, set.successMail, set.continueCommand, set.fallbackModel, set.opencodeServer],
+    [0, 5, false, true, false, 'refine-and-run --only 35', 'gogogo/claude-opus-5-5', 'http://127.0.0.1:4096'])
+  const old = parseArgs(['specs/35-foo', '--claude-timeout-minutes', '7'])
+  assert.equal(old.fallbackTimeoutMinutes, 7)
+  assert.match(old.deprecated[0], /--fallback-timeout-minutes/u)
+  assert.throws(() => parseArgs(['specs/35-foo', '--fallback-timeout-minutes', '0']), /--fallback-timeout-minutes 需要正数/u)
   assert.throws(() => parseArgs(['specs/35-foo', '--fix-rounds', '-1']), /需要一个值|非负整数/u)
   assert.throws(() => parseArgs(['specs/35-foo', '--fix-rounds', '1.5']), /非负整数/u)
   assert.equal(refineCommand(parseArgs(['specs/35-foo']), 'specs/35-foo'), 'refine-plan specs/35-foo')
@@ -787,15 +798,18 @@ const fixDecision = (next, extra = {}) => ({
   next, rootCause: `根因-${next}`, summary: `经过-${next}`, actionsTaken: [`做了-${next}`],
   userActions: next === 'give-up' ? ['R1-2：保留旧接口（兼容老客户端）还是删掉（少维护一套）；推荐删掉'] : [], ...extra,
 })
+const SESSION = { id: 'ses_server1', title: 'REPO · M35 plan 评审兜底 · 11-15 09:30', directory: '/repo' }
 
-// refineSpec with fakes: the runs and Claude's answers come from queues; an
-// answer's `stray` lists the files it changed outside the documents in scope.
-function refineWorld({ runs, answers = [], claudeProblem = null }) {
-  const calls = { runs: 0, claude: [], log: '' }
+// refineSpec with fakes: the runs and the session's answers come from queues;
+// an answer's `stray` lists the files it changed outside the documents in
+// scope, `commit` moves HEAD.
+function refineWorld({ runs, answers = [], fallbackProblem = null, handoverResult = undefined }) {
+  const calls = { runs: 0, fallback: [], handover: [], log: '' }
   let clock = 0
   let stray = []
+  let head = 'base'
   const deps = {
-    claudeProblem, label: 'M35',
+    fallbackProblem, label: 'M35',
     refineOnce: async () => {
       calls.runs += 1
       const next = runs.shift()
@@ -807,16 +821,23 @@ function refineWorld({ runs, answers = [], claudeProblem = null }) {
       reportFile: result.paths.reportFile, runDir: result.paths.runDir, logFile: result.paths.logFile,
       continueCommand: 'refine-and-run --only 35', rerunCommand: 'refine-plan specs/35-foo', machineNotes: ['Docker 有时要重启'],
     }),
-    runClaude: async request => {
-      calls.claude.push(request)
+    decisionSlot: round => ({ file: `/repo/.plan-refine-logs/fallback/run-1/35-foo/round-${round}.json`, nonce: `nonce-${round}` }),
+    runFallback: async request => {
+      calls.fallback.push(request)
       const answer = answers.shift()
-      assert.ok(answer, 'unexpected Claude call')
+      assert.ok(answer, 'unexpected fallback round')
       stray = answer.stray ?? []
-      return { started: true, logFile: '/repo/.plan-refine-logs/claude-35-foo.log', sessionId: request.sessionId, ...answer }
+      if (answer.commit) head = 'moved'
+      if (answer.started === false) return { started: false, session: null, error: answer.error, stopped: true }
+      return { started: true, logFile: '/repo/.plan-refine-logs/fallback-35-foo.log', stopped: true, ...answer, session: request.session ?? { ...SESSION } }
+    },
+    handover: async session => {
+      calls.handover.push({ ...session })
+      return handoverResult === undefined ? { summary: 'R1-2：保留还是删掉旧接口？建议删掉。', error: null, stopped: true, title: `${session.title} · 待你处理` } : handoverResult
     },
     snapshot: () => stray.length,
     stray: (before, after) => (after > before ? stray : []),
-    uuid: () => 'session-1',
+    head: () => head,
     now: () => (clock += 60_000),
     log: text => { calls.log += text },
   }
@@ -824,113 +845,189 @@ function refineWorld({ runs, answers = [], claudeProblem = null }) {
 }
 const refineOptions = (...extra) => parseArgs(['specs/35-foo', ...extra])
 
-test('a clean approval needs no Claude', async () => {
+test('a clean approval needs no fallback', async () => {
   const { deps, calls } = refineWorld({ runs: [runResult('approved')] })
   const result = await refineSpec(refineOptions(), deps)
   assert.equal(result.result, 'approved')
-  assert.equal(calls.claude.length, 0)
-  assert.deepEqual(result.claudeRounds, [])
+  assert.equal(calls.fallback.length, 0)
+  assert.deepEqual(result.fallbackRounds, [])
   assert.equal(result.session, null)
 })
 
-test('unresolved issues: Claude fixes the plan, the review runs again and approves', async () => {
+test('unresolved issues: the session fixes the plan, the review runs again and approves', async () => {
   const { deps, calls } = refineWorld({ runs: [runResult('unresolved'), runResult('approved')], answers: [{ decision: fixDecision('rerun') }] })
   const result = await refineSpec(refineOptions(), deps)
   assert.equal(result.result, 'approved')
-  assert.equal(calls.runs, 2)
-  const [request] = calls.claude
-  assert.equal(request.resume, false)
-  assert.equal(request.sessionId, 'session-1')
-  assert.equal(request.name, 'M35 plan 自动处理')
+  assert.equal(calls.runs, 2, 'a fix is never trusted without a new review')
+  const [request] = calls.fallback
+  assert.equal(request.session, null)
+  assert.deepEqual(request.slot, { file: '/repo/.plan-refine-logs/fallback/run-1/35-foo/round-1.json', nonce: 'nonce-1' })
   assert.match(request.prompt, /# Unattended plan review follow-up: M35：示例/u)
   assert.match(request.prompt, /The round limit was reached with blocking issues left/u)
   assert.match(request.prompt, /refine-plan's verdict: `结论-unresolved`/u)
   assert.match(request.prompt, /the only files anyone may change: `specs\/35-foo\/plan\.md`/u)
   assert.match(request.prompt, /tell them to run `refine-and-run --only 35`/u)
   assert.match(request.prompt, /- Docker 有时要重启/u)
+  assert.match(request.prompt, /write exactly one JSON object to `\/repo\/\.plan-refine-logs\/fallback\/run-1\/35-foo\/round-1\.json`[\s\S]*`next` is one of `rerun`, `give-up`/u)
+  assert.doesNotMatch(request.prompt, /Claude/u)
   assert.deepEqual(result.earlierRuns, ['.plan-refine-logs/35-foo-unresolved'])
-  assert.equal(result.claudeRounds.length, 1)
-  assert.equal(result.claudeRounds[0].decision.next, 'rerun')
+  assert.equal(result.fallbackRounds.length, 1)
+  assert.equal(result.fallbackRounds[0].decision.next, 'rerun')
+  assert.equal(calls.handover.length, 0, 'approved: nothing to hand over')
   const mail = mailFor({ ...result, spec: result.shown })
-  assert.match(mail.subject, /^✅ plan 评审 M35：示例：结论-approved（Claude 处理后）$/u)
-  assert.match(mail.text, /Claude 处理了什么：\n {2}第 1 轮 · rerun（重新评审）/u)
+  assert.match(mail.subject, /^✅ plan 评审 M35：示例：结论-approved（兜底处理后）$/u)
+  assert.match(mail.text, /兜底会话处理了什么：\n {2}第 1 轮 · rerun（重新评审） · 1 分 0 秒\n {4}会话：ses_server1/u)
   assert.doesNotMatch(mail.text, /你需要做的/u)
-  const section = claudeReportSection(result.claudeRounds, result.earlierRuns)
-  assert.match(section, /## 无人值守 Claude 的处理/u)
+  const section = fallbackReportSection(result.fallbackRounds, result.earlierRuns, result.session)
+  assert.match(section, /## 无人值守兜底会话的处理/u)
+  assert.match(section, /OpenCode 兜底会话（ses_server1）处理了 1 轮/u)
   assert.match(section, /`\.plan-refine-logs\/35-foo-unresolved`/u)
   assert.match(section, /根因：根因-rerun/u)
 })
 
-test('a decision Claude cannot make: it gives up, and the mail carries its analysis and the session', async () => {
+test('a decision the session cannot make: it gives up, stops, sums up, and the mail names the session', async () => {
   const decisions = [{ source: '第 1 轮评审', text: '### R1-2：要不要保留旧接口' }]
   const { deps, calls } = refineWorld({ runs: [runResult('approved', { decisions })], answers: [{ decision: fixDecision('give-up') }] })
   const result = await refineSpec(refineOptions(), deps)
   assert.equal(result.result, 'decisions')
   assert.equal(result.outcome, '结论-approved，1 个问题需要你决定')
   assert.equal(calls.runs, 1)
-  assert.match(calls.claude[0].prompt, /items are marked 需人工决定/u)
-  assert.match(calls.claude[0].prompt, /Never make such a decision yourself/u)
-  assert.deepEqual(result.session, { id: 'session-1', title: 'M35 plan 待处理', started: true })
-  const mail = mailFor({ ...result, spec: result.shown, continueCommand: 'refine-and-run --only 35', handedOver: true })
+  assert.match(calls.fallback[0].prompt, /items are marked 需人工决定/u)
+  assert.match(calls.fallback[0].prompt, /Never make such a decision yourself/u)
+  assert.equal(calls.handover.length, 1)
+  assert.equal(calls.handover[0].id, 'ses_server1')
+  assert.equal(result.session.id, 'ses_server1')
+  assert.equal(result.session.title, 'REPO · M35 plan 评审兜底 · 11-15 09:30 · 待你处理')
+  const mail = mailFor({ ...result, spec: result.shown, continueCommand: 'refine-and-run --only 35', endpoint: { url: 'http://127.0.0.1:49374', version: '2.2.7', explicit: false } })
   assert.match(mail.subject, /^❓ plan 评审 M35：示例：结论-approved，1 个问题需要你决定$/u)
   assert.match(mail.text, /根因：根因-give-up\n你需要做的：\n {2}1\. R1-2：保留旧接口/u)
-  assert.match(mail.text, /Claude 已经做了：\n {2}第 1 轮 · give-up（交给你）/u)
-  assert.match(mail.text, /接管 Claude 会话（会话 ID session-1）[\s\S]*电脑上已经用 Remote Control 打开了这个会话/u)
-  assert.match(mail.text, /处理好后继续：refine-and-run --only 35/u)
+  assert.match(mail.text, /兜底会话已经做了：\n {2}第 1 轮 · give-up（交给你）/u)
+  assert.match(mail.text, /OpenCode 兜底会话「REPO · M35 plan 评审兜底 · 11-15 09:30 · 待你处理」\n {2}会话 ID：ses_server1\n {2}项目目录：\/repo/u)
+  assert.match(mail.text, /会话整理的待决事项：\n {2}R1-2：保留还是删掉旧接口/u)
+  assert.match(mail.text, /opencode --session ses_server1 \/repo/u)
+  assert.match(mail.text, /处理好后继续：refine-and-run --only 35\n {2}（会重新评审/u)
+  assert.doesNotMatch(mail.text, /claude|Remote Control/iu)
 })
 
-test('--accept-decisions: an approval with decisions is done, without Claude', async () => {
+test('--no-handover keeps the session as it is and says so', async () => {
+  const decisions = [{ source: '第 1 轮评审', text: '### R1-2：要不要保留旧接口' }]
+  const { deps, calls } = refineWorld({ runs: [runResult('approved', { decisions })], answers: [{ decision: fixDecision('give-up') }] })
+  const result = await refineSpec(refineOptions('--no-handover'), deps)
+  assert.equal(calls.handover.length, 0)
+  assert.equal(result.noHandover, true)
+  assert.match(mailFor({ ...result, spec: result.shown }).text, /--no-handover：没有让会话整理交接摘要/u)
+})
+
+test('--accept-decisions: an approval with decisions is done, without a fallback', async () => {
   const decisions = [{ source: '第 1 轮评审', text: '### R1-2：要不要保留旧接口' }]
   const { deps, calls } = refineWorld({ runs: [runResult('approved', { decisions })] })
   const result = await refineSpec(refineOptions('--accept-decisions'), deps)
   assert.equal(result.result, 'approved')
-  assert.equal(calls.claude.length, 0)
+  assert.equal(calls.fallback.length, 0)
 })
 
-test('the round limit of Claude: a second failure after a rerun is the user\'s', async () => {
+test('the round limit of the fallback: a second failure after a rerun is the user\'s', async () => {
   const { deps, calls } = refineWorld({ runs: [runResult('failed'), runResult('failed')], answers: [{ decision: fixDecision('rerun') }] })
   const result = await refineSpec(refineOptions(), deps)
   assert.equal(result.result, 'failed')
-  assert.equal(calls.claude.length, 1)
-  assert.equal(result.stopReason, 'Claude 处理 1 轮后仍然需要你处理。')
-  assert.equal(result.session.id, 'session-1')
+  assert.equal(calls.fallback.length, 1)
+  assert.equal(result.stopReason, '兜底会话处理 1 轮后仍然需要你处理。')
+  assert.equal(result.session.id, 'ses_server1')
+  assert.equal(calls.handover.length, 1)
 })
 
-test('a second round resumes the session with the new failure', async () => {
+test('a second round continues the same session with the new failure', async () => {
   const { deps, calls } = refineWorld({
     runs: [runResult('failed'), runResult('unresolved'), runResult('approved')],
     answers: [{ decision: fixDecision('rerun') }, { decision: fixDecision('rerun') }],
   })
   const result = await refineSpec(refineOptions('--fix-rounds', '2'), deps)
   assert.equal(result.result, 'approved')
-  assert.equal(calls.claude[1].resume, true)
-  assert.match(calls.claude[1].prompt, /# Round 2 of 2: the re-run did not end cleanly either/u)
-  assert.match(calls.claude[1].prompt, /ran `refine-plan specs\/35-foo`/u)
-  assert.match(calls.claude[1].prompt, /blocking issues left/u)
+  assert.equal(calls.fallback[1].session.id, 'ses_server1')
+  assert.match(calls.fallback[1].prompt, /# Round 2 of 2: the re-run did not end cleanly either/u)
+  assert.match(calls.fallback[1].prompt, /ran `refine-plan specs\/35-foo`/u)
+  assert.match(calls.fallback[1].prompt, /blocking issues left/u)
+  assert.match(calls.fallback[1].prompt, /round-2\.json`[\s\S]*`nonce` is exactly `nonce-2`/u)
   assert.deepEqual(result.earlierRuns, ['.plan-refine-logs/35-foo-failed', '.plan-refine-logs/35-foo-unresolved'])
 })
 
-test('Claude changing files outside the documents stops the run before another review', async () => {
-  const { deps, calls } = refineWorld({ runs: [runResult('unresolved')], answers: [{ decision: fixDecision('rerun'), stray: ['code.js'] }] })
-  const result = await refineSpec(refineOptions(), deps)
-  assert.equal(calls.runs, 1)
+test('changing files outside the documents, or committing, stops the run before another review', async () => {
+  let world = refineWorld({ runs: [runResult('unresolved')], answers: [{ decision: fixDecision('rerun'), stray: ['code.js'] }] })
+  let result = await refineSpec(refineOptions(), world.deps)
+  assert.equal(world.calls.runs, 1)
   assert.equal(result.result, 'unresolved')
-  assert.equal(result.stopReason, 'Claude 改动了范围以外的文件：code.js，没有重新评审。')
+  assert.equal(result.stopReason, '兜底会话改动了范围以外的文件：code.js，没有重新评审。')
+  world = refineWorld({ runs: [runResult('unresolved')], answers: [{ decision: fixDecision('rerun'), commit: true }] })
+  result = await refineSpec(refineOptions(), world.deps)
+  assert.equal(world.calls.runs, 1)
+  assert.match(result.stopReason, /兜底会话不允许提交，但这一轮里 HEAD 变了/u)
 })
 
-test('no Claude: --fix-rounds 0, or Claude not usable, or no usable answer', async () => {
+test('no fallback: --fix-rounds 0, no service or model, no usable answer, or a stop that cannot be confirmed', async () => {
   let world = refineWorld({ runs: [runResult('unresolved')] })
   let result = await refineSpec(refineOptions('--fix-rounds', '0'), world.deps)
   assert.equal(result.result, 'unresolved')
   assert.equal(result.stopReason, null)
-  world = refineWorld({ runs: [runResult('unresolved')], claudeProblem: 'Claude Code 没有登录' })
+  world = refineWorld({ runs: [runResult('unresolved')], fallbackProblem: '找不到 OpenCode 后台服务的登记' })
   result = await refineSpec(refineOptions(), world.deps)
-  assert.equal(result.stopReason, '没有让 Claude 处理：Claude Code 没有登录')
+  assert.equal(result.stopReason, '没有交给 OpenCode 兜底会话：找不到 OpenCode 后台服务的登记')
   assert.equal(result.session, null)
-  world = refineWorld({ runs: [runResult('unresolved')], answers: [{ error: 'Claude 以 error_max_turns 结束：' }] })
+  assert.equal(world.calls.fallback.length, 0)
+  world = refineWorld({ runs: [runResult('unresolved')], answers: [{ error: '兜底会话没有写出结论文件 /repo/x.json' }] })
   result = await refineSpec(refineOptions(), world.deps)
-  assert.equal(result.stopReason, 'Claude 没有给出可用的结论：Claude 以 error_max_turns 结束：')
-  assert.match(mailFor({ ...result, spec: result.shown }).text, /错误：Claude 以 error_max_turns 结束/u)
+  assert.equal(result.stopReason, '兜底会话没有给出可用的结论：兜底会话没有写出结论文件 /repo/x.json')
+  assert.equal(world.calls.runs, 1)
+  assert.match(mailFor({ ...result, spec: result.shown }).text, /错误：兜底会话没有写出结论文件/u)
+  assert.equal(world.calls.handover.length, 1, 'the stopped session is still summed up for the user')
+  world = refineWorld({ runs: [runResult('unresolved')], answers: [{ error: '超过 1 分 0 秒 没有结束，已请求取消，但没能确认它已停止', stopped: false }] })
+  result = await refineSpec(refineOptions(), world.deps)
+  assert.match(result.stopReason, /兜底会话没能确认已停止，没有重新评审/u)
+  assert.equal(world.calls.handover.length, 0, 'no summary while it may still be writing')
+  assert.match(mailFor({ ...result, spec: result.shown }).text, /没能确认它的自动执行已经停止/u)
+})
+
+test('a summary turn that cannot be confirmed stopped marks the session as possibly running', async () => {
+  const decisions = [{ source: '第 1 轮评审', text: '### R1-2：要不要保留旧接口' }]
+  const { deps } = refineWorld({
+    runs: [runResult('approved', { decisions })], answers: [{ decision: fixDecision('give-up') }],
+    handoverResult: { summary: null, error: '没能确认交接摘要那一轮已停止：会话仍在执行', stopped: false, title: SESSION.title },
+  })
+  const result = await refineSpec(refineOptions(), deps)
+  assert.equal(result.session.stopped, false)
+  assert.notEqual(result.result, 'approved')
+  assert.match(result.stopReason, /交接摘要那一轮没能确认已停止，兜底会话 ses_server1 可能还在运行/u)
+  assert.match(mailFor({ ...result, spec: result.shown }).text, /没能确认它的自动执行已经停止/u)
+})
+
+test('a batch stops at the first session that cannot be confirmed stopped: the next spec never starts', async () => {
+  const entry = label => ({ target: { label }, prepared: { label } })
+  const started = []
+  const log = []
+  const { results, halted } = await refineEntries([entry('specs/35-foo'), entry('specs/36-bar'), entry('specs/37-baz')], {
+    log: text => log.push(text),
+    refineOne: async item => {
+      started.push(item.target.label)
+      return { ...runResult('unresolved'), label: item.target.label, shown: item.target.label, session: { ...SESSION, stopped: false } }
+    },
+  })
+  assert.deepEqual(started, ['specs/35-foo'], 'neither 36 nor 37 was reviewed')
+  assert.deepEqual(halted, { label: 'specs/35-foo', session: { ...SESSION, stopped: false } })
+  assert.deepEqual(results.map(result => [result.label, result.result]), [['specs/35-foo', 'unresolved'], ['specs/36-bar', 'failed'], ['specs/37-baz', 'failed']])
+  assert.match(results[1].outcome, /未评审：批量评审已中止（specs\/35-foo 的兜底会话 ses_server1 没能确认已停止）/u)
+  assert.match(log.join(''), /specs\/35-foo 的兜底会话 ses_server1 没能确认已停止，可能还在运行：中止批量评审/u)
+  assert.notEqual(worstResult(results), 'approved')
+  assert.deepEqual(resultsRecord(results).map(record => record.result), ['unresolved', 'failed', 'failed'], 'refine-and-run commits none of them')
+  const mail = batchMail(results, '', halted)
+  assert.match(mail.subject, /^❌ plan 评审 3 个：未解决 1、失败 2$/u)
+  assert.match(mail.text, /■ 批量评审已中止：specs\/35-foo 的兜底会话 ses_server1 没能确认已停止，可能还在运行/u)
+  assert.match(mail.text, /接管：OpenCode 会话「[^」]+」，会话 ID ses_server1，项目 \/repo（⚠ 没能确认它已停止，先在 OpenCode 里停止它）/u)
+
+  // A stopped session, or none, does not stop the batch.
+  const calm = await refineEntries([entry('specs/35-foo'), entry('specs/36-bar')], {
+    refineOne: async item => ({ ...runResult('unresolved'), label: item.target.label, session: { ...SESSION, stopped: true } }),
+  })
+  assert.equal(calm.halted, null)
+  assert.deepEqual(calm.results.map(result => result.result), ['unresolved', 'unresolved'])
 })
 
 test('the prompts describe a run that never got to a review', () => {
@@ -938,6 +1035,7 @@ test('the prompts describe a run that never got to a review', () => {
     title: 'M35：示例', spec: 'specs/35-foo', repo: '/repo', documents: ['specs/35-foo/plan.md', 'docs/API.md'], kind: 'failed',
     outcome: '运行没有正常完成，没有评审记录', problems: ['没有执行 --start，找不到这次的记录目录'], reportFile: null, runDir: null, logFile: '/repo/log',
     round: 1, maxRounds: 1, continueCommand: 'refine-plan specs/35-foo', rerunCommand: 'refine-plan specs/35-foo',
+    slot: { file: '/repo/.plan-refine-logs/fallback/r/35-foo/round-1.json', nonce: 'n1' },
   }
   const prompt = fixPrompt(context)
   assert.match(prompt, /`specs\/35-foo\/plan\.md`, `docs\/API\.md`/u)
@@ -953,68 +1051,125 @@ test('the batch mail counts decisions and names each session to take over', () =
     { shown: 'specs/35-foo', repo: '/repo', result: 'approved', outcome: '第 1 轮评审通过', problems: [], reportFile: null, durationMs: 1000, decisions: [] },
     {
       shown: 'specs/36-bar', repo: '/repo', result: 'decisions', outcome: '第 2 轮评审通过，1 个问题需要你决定', problems: [], reportFile: null, durationMs: 1000,
-      decisions: [{ source: 'x', text: 'R2-1' }], claudeRounds: [{ decision: fixDecision('give-up') }], session: { id: 'session-2', title: 'M36 plan 待处理' },
+      decisions: [{ source: 'x', text: 'R2-1' }], fallbackRounds: [{ decision: fixDecision('give-up') }],
+      session: { id: 'ses_two', title: 'REPO · M36 plan 评审兜底 · 11-15 09:30 · 待你处理', directory: '/repo', stopped: true },
     },
   ], '')
   assert.match(mail.subject, /^❓ plan 评审 2 个：通过 1、待决定 1$/u)
-  assert.match(mail.text, /❓ specs\/36-bar：[\s\S]*Claude 处理 1 轮：根因-give-up[\s\S]*→ R1-2：保留旧接口[\s\S]*claude --resume session-2 --remote-control "M36 plan 待处理"/u)
+  assert.match(mail.text, /❓ specs\/36-bar：[\s\S]*兜底会话处理 1 轮：根因-give-up[\s\S]*→ R1-2：保留旧接口[\s\S]*接管：OpenCode 会话「REPO · M36 plan 评审兜底 · 11-15 09:30 · 待你处理」，会话 ID ses_two，项目 \/repo/u)
+  assert.match(mail.text, /已配对的手机 OpenCode App/u)
 })
 
-// A stand-in for `claude` (version, login and one -p round): FAKE_CLAUDE says
-// what the round does to the plan named in the prompt and what it answers.
-const FAKE_CLAUDE = `#!/usr/bin/env node
-const { appendFileSync } = require('node:fs')
-const args = process.argv.slice(2)
-if (args[0] === '--version') { console.log('2.1.300 (Claude Code)'); process.exit(0) }
-if (args[0] === 'auth') process.exit(0)
-let prompt = ''
-process.stdin.on('data', chunk => { prompt += chunk })
-process.stdin.on('end', () => {
-  const plan = /- Plan: \\x60([^\\x60]+)\\x60/.exec(prompt)[1]
-  const mode = process.env.FAKE_CLAUDE
-  if (mode === 'fix') appendFileSync(plan, '\\nCLAUDE FIXED\\n')
-  if (mode === 'stray') appendFileSync('code.js', 'stray\\n')
-  const next = mode === 'give-up' ? 'give-up' : 'rerun'
-  const sessionId = args[args.indexOf(args.includes('--resume') ? '--resume' : '--session-id') + 1]
-  console.log(JSON.stringify({ type: 'result', subtype: 'success', is_error: false, session_id: sessionId, structured_output: {
-    next, rootCause: '评审轮次用完', summary: '补了缺少的说明', actionsTaken: ['在 plan.md 补了说明'], userActions: next === 'give-up' ? ['决定要不要保留旧接口'] : [],
-  } }))
-})
-`
-
-function withFakeClaude(dir) {
-  writeFileSync(join(dir, 'fake-claude'), FAKE_CLAUDE)
-  chmodSync(join(dir, 'fake-claude'), 0o755)
-  return join(dir, 'fake-claude')
+// The fallback against a fake OpenCode service: FAKE_FALLBACK says what the
+// session does to the plan named in its prompt and what it answers.
+async function withFakeService(mode, fn) {
+  const service = await startFakeOpenCode({
+    onPrompt: async ({ text }) => {
+      if (text.startsWith('自动处理到此结束')) return { reply: '要你决定：要不要保留旧接口（建议删掉）。处理好后运行 refine-plan。' }
+      const plan = /- Plan: `([^`]+)` in `([^`]+)`/u.exec(text)
+      const file = plan ? join(plan[2], plan[1]) : null
+      if (mode === 'fix') writeFileSync(file, `${readFileSync(file, 'utf8')}\nFALLBACK FIXED\n`)
+      if (mode === 'stray') writeFileSync(join(plan[2], 'code.js'), 'stray\n')
+      if (mode !== 'silent') {
+        writeAnswer(text, {
+          next: mode === 'give-up' ? 'give-up' : 'rerun', rootCause: '评审轮次用完', summary: '补了缺少的说明', actionsTaken: ['在 plan.md 补了说明'],
+          userActions: mode === 'give-up' ? ['决定要不要保留旧接口'] : [],
+        })
+      }
+      return { reply: '完成。' }
+    },
+  })
+  try {
+    await fn(service, ['--opencode-server', service.url], { OPENCODE_PASSWORD: service.password })
+  } finally {
+    await service.close()
+  }
 }
 
-test('end to end: Claude fixes an unresolved plan and the second review approves it', unix, () => withFakeRepo(async dir => {
-  const claude = withFakeClaude(dir)
-  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1', CLAUDE_BIN: claude, FAKE_CLAUDE: 'fix' })
+test('end to end: the fallback session fixes an unresolved plan and the second review approves it', unix, () => withFakeRepo(dir => withFakeService('fix', async (service, flags, env) => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2', ...flags], { FAKE_LIMIT: '1', ...env })
   assert.equal(code, 0, output)
-  assert.match(output, /交给 Claude（第 1\/1 轮/u)
-  assert.match(output, /✅ plan 评审 M99：示例：第 1 轮评审通过（Claude 处理后）/u)
-  assert.match(readFileSync(join(dir, 'specs/35-foo/plan.md'), 'utf8'), /FIXED 1[\s\S]*CLAUDE FIXED/u)
-  assert.match(report(dir), /## 无人值守 Claude 的处理[\s\S]*根因：评审轮次用完/u)
+  assert.match(output, /兜底会话：http:\/\/127\.0\.0\.1:\d+（OpenCode 2\.2\.7，--opencode-server）；模型 gogogo\/claude-opus-5-5（默认值）/u)
+  assert.match(output, /交给 OpenCode 兜底会话（第 1\/1 轮，新会话）/u)
+  assert.match(output, /✅ plan 评审 M99：示例：第 1 轮评审通过（兜底处理后）/u)
+  assert.match(readFileSync(join(dir, 'specs/35-foo/plan.md'), 'utf8'), /FIXED 1[\s\S]*FALLBACK FIXED/u)
+  assert.match(report(dir), /## 无人值守兜底会话的处理[\s\S]*根因：评审轮次用完/u)
+  const [session] = service.state.sessions.values()
+  assert.equal(service.state.sessions.size, 1)
+  assert.equal(session.directory, realpathSync(dir))
+  assert.deepEqual(session.model, { providerID: 'gogogo', id: 'claude-opus-5-5' })
+  assert.match(session.title, /^refine-plan-[^ ]+ · M35 plan 评审兜底 · \d{2}-\d{2} \d{2}:\d{2}$/u)
+  assert.ok(session.permissions.some(rule => rule.action === 'edit' && rule.resource === '*' && rule.effect === 'deny'))
+  assert.ok(session.permissions.some(rule => rule.action === 'edit' && rule.resource === 'specs/35-foo/plan.md' && rule.effect === 'allow'))
   const logs = readdirSync(join(dir, '.plan-refine-logs'))
-  assert.equal(logs.filter(name => !name.endsWith('.log')).length, 2, 'two record directories')
-  assert.ok(logs.some(name => name.startsWith('claude-35-foo-')), 'the Claude round is logged')
-}))
+  assert.equal(logs.filter(name => !name.endsWith('.log') && name !== 'fallback' && !name.endsWith('.jsonl')).length, 2, 'two record directories')
+  assert.ok(logs.some(name => name.startsWith('fallback-35-foo-')), 'the round is logged')
+  const recorded = readFileSync(join(dir, '.plan-refine-logs', 'fallback-sessions.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line))
+  assert.deepEqual(recorded.map(line => line.sessionId), [session.id])
+  assert.doesNotMatch(readFileSync(join(dir, '.plan-refine-logs', 'fallback-sessions.jsonl'), 'utf8'), new RegExp(service.password, 'u'))
+  const status = execFileSync('git', ['status', '--porcelain'], { cwd: dir, encoding: 'utf8' }).split('\n').filter(Boolean).sort()
+  assert.deepEqual(status, [' M specs/35-foo/plan.md', '?? specs/35-foo/refine-report.md'], 'the answer files are records, not changes')
+})))
 
-test('end to end: Claude gives up, the run exits 3 and names the session', unix, () => withFakeRepo(async dir => {
-  const claude = withFakeClaude(dir)
-  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1', CLAUDE_BIN: claude, FAKE_CLAUDE: 'give-up' })
+test('end to end: the session gives up; it is stopped, sums up, and the output names it without a terminal', unix, () => withFakeRepo(dir => withFakeService('give-up', async (service, flags, env) => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2', ...flags], { FAKE_LIMIT: '1', ...env })
   assert.equal(code, 3, output)
+  const [session] = service.state.sessions.values()
   assert.match(output, /你需要做的：\n {2}1\. 决定要不要保留旧接口/u)
-  assert.match(output, /claude --resume [0-9a-f-]{36} --remote-control "M35 plan 待处理"/u)
+  assert.match(output, new RegExp(`会话 ID：${session.id}`, 'u'))
+  assert.match(output, /会话整理的待决事项：\n {2}要你决定：要不要保留旧接口/u)
   assert.match(output, /处理好后继续：refine-plan specs\/35-foo --max-rounds 2/u)
-}))
+  assert.equal(session.prompts.length, 2, 'the fix round, then the summary')
+  assert.ok(session.permissions.every(rule => rule.effect !== 'deny'), 'handed over: what was denied now asks')
+  assert.match(session.title, /· 待你处理$/u)
+  assert.equal(session.active, false)
+})))
 
-test('end to end: Claude touching code stops before another review', unix, () => withFakeRepo(async dir => {
-  const claude = withFakeClaude(dir)
-  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1', CLAUDE_BIN: claude, FAKE_CLAUDE: 'stray' })
+test('end to end: a session touching code stops before another review', unix, () => withFakeRepo(dir => withFakeService('stray', async (service, flags, env) => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2', ...flags], { FAKE_LIMIT: '1', ...env })
   assert.equal(code, 3, output)
-  assert.match(output, /Claude 改动了范围以外的文件：code\.js/u)
+  assert.match(output, /兜底会话改动了范围以外的文件：code\.js/u)
+})))
+
+test('end to end: a session that writes no answer is a failure, not a rerun', unix, () => withFakeRepo(dir => withFakeService('silent', async (service, flags, env) => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2', ...flags], { FAKE_LIMIT: '1', ...env })
+  assert.equal(code, 3, output)
+  assert.match(output, /兜底会话没有给出可用的结论：兜底会话没有写出结论文件/u)
+  assert.equal(readdirSync(join(dir, '.plan-refine-logs')).filter(name => /^35-foo-[^.]+$/u.test(name)).length, 1, 'no second review')
+})))
+
+test('end to end: a session that cannot be confirmed stopped ends the batch; the second plan is never reviewed', unix, () => withFakeRepo(async dir => {
+  mkdirSync(join(dir, 'specs/36-bar'))
+  writeFileSync(join(dir, 'specs/36-bar/plan.md'), PLAN)
+  execFileSync('git', ['add', '.'], { cwd: dir })
+  execFileSync('git', ['commit', '-qm', 'a second plan'], { cwd: dir })
+  const service = await startFakeOpenCode({
+    onPrompt: async ({ text, fake }) => {
+      writeAnswer(text, { next: 'rerun', rootCause: '评审轮次用完', summary: '补了说明', actionsTaken: ['补了说明'], userActions: [] })
+      // From now on the service cannot tell whether the session's commands stopped.
+      fake.state.failShellList = true
+      return { reply: '完成。' }
+    },
+  })
+  try {
+    const file = join(dir, 'results.json')
+    const { code, output } = await runRefine(dir, ['--only', '35,36', '--max-rounds', '2', '--results-file', file, '--opencode-server', service.url],
+      { FAKE_LIMIT: '1', OPENCODE_PASSWORD: service.password })
+    const [session] = service.state.sessions.values()
+    assert.equal(service.state.sessions.size, 1, 'no session for the second plan')
+    assert.equal(code, 1, output)
+    assert.match(output, new RegExp(`specs/35-foo 的兜底会话 ${session.id} 没能确认已停止，可能还在运行：中止批量评审`, 'u'))
+    assert.match(output, new RegExp(`■ 批量评审已中止：specs/35-foo 的兜底会话 ${session.id}`, 'u'))
+    assert.match(output, /❌ specs\/36-bar：未评审：批量评审已中止/u)
+    assert.equal(session.prompts.length, 1, 'no summary turn while it may still run')
+    assert.ok(session.permissions.some(rule => rule.action === 'subagent' && rule.effect === 'deny'), 'still the unattended rules')
+    const logs = readdirSync(join(dir, '.plan-refine-logs'))
+    assert.equal(logs.filter(name => name.startsWith('36-bar-')).length, 0, 'the second plan was not even started')
+    assert.equal(logs.filter(name => /^35-foo-[^.]+$/u.test(name)).length, 1, 'and the first was not reviewed again')
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).map(record => [record.label, record.result]), [['specs/35-foo', 'unresolved'], ['specs/36-bar', 'failed']])
+  } finally {
+    await service.close()
+  }
 }))
 
 test('the results record: each spec\'s result and the hashes of what was reviewed', () => {
@@ -1060,8 +1215,11 @@ test('end to end: a batch writes its results file, with no mail when all pass un
   assert.ok(records[0].hashes['specs/35-foo/refine-report.md'])
 }))
 
-test('end to end: without a usable claude the run says so and mails as before', unix, () => withFakeRepo(async dir => {
+test('end to end: without a reachable OpenCode service the run says so and mails as before', unix, () => withFakeRepo(async dir => {
   const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1' })
   assert.equal(code, 3, output)
-  assert.match(output, /没有让 Claude 处理：/u)
+  assert.match(output, /找不到 OpenCode 后台服务的登记[\s\S]*没有交给 OpenCode 兜底会话：/u)
+  const refused = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2', '--opencode-server', 'http://127.0.0.1:1'], { FAKE_LIMIT: '1' })
+  assert.equal(refused.code, 3, refused.output)
+  assert.match(refused.output, /没有交给 OpenCode 兜底会话：连不上 OpenCode 服务 http:\/\/127\.0\.0\.1:1/u)
 }))

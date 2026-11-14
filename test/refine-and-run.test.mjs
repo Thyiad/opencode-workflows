@@ -33,6 +33,18 @@ test('arguments: the selection, and which options go to refine-plan, run-milesto
   assert.throws(() => parseArgs(['--only', '35', '--max-rounds']), /需要一个值/u)
 })
 
+test('arguments: the fallback options go to both commands, and the old timeout name is passed on under the new one', () => {
+  const options = parseArgs(['--only', '35', '--fallback-model', 'gogogo/claude-opus-5-5', '--opencode-server', 'http://127.0.0.1:4096',
+    '--claude-timeout-minutes', '30'])
+  const both = ['--fallback-model', 'gogogo/claude-opus-5-5', '--opencode-server', 'http://127.0.0.1:4096', '--fallback-timeout-minutes', '30']
+  assert.deepEqual(options.refineArgs, both)
+  assert.deepEqual(options.autoArgs, both)
+  assert.deepEqual(options.passArgs, both)
+  assert.match(options.deprecated[0], /--claude-timeout-minutes 已改名为 --fallback-timeout-minutes/u)
+  assert.match(continueCommand(options), /--fallback-timeout-minutes 30/u)
+  assert.deepEqual(parseArgs(['--only', '35', '--fallback-timeout-minutes', '15']).deprecated, [])
+})
+
 test('one spec directory or a selection, passed on as run-milestones takes it', () => {
   const root = realpathSync(resolve(dirname(fileURLToPath(import.meta.url)), '..'))
   assert.deepEqual(selectionArgs(parseArgs(['specs/35-foo'], root)), ['--only', '35'])

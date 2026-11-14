@@ -824,6 +824,15 @@ export function trackRoot(child) {
   child.on('close', () => runningRoots.delete(child.pid))
 }
 
+// Work that is not a local process tree, such as an OpenCode fallback session on
+// the shared service: killing local processes does not stop it, so Ctrl+C awaits
+// `cancel()` before the trees are stopped. Returns the function that untracks it.
+const cancellers = new Set()
+export function trackCancel(cancel) {
+  cancellers.add(cancel)
+  return () => cancellers.delete(cancel)
+}
+
 const runEnds = new Set()
 // A kill that leaves the process running is retried this often, killRetryMs apart.
 const KILL_ROUNDS = 3
@@ -984,6 +993,7 @@ export function installInterruptHandler(afterStop = survivors => {
     interrupting = true
     process.stderr.write(`\n收到 ${signal}，正在结束 opencode 和它启动的全部进程……（再按一次 Ctrl+C 立即退出）\n`)
     for (const end of runEnds) end.abort()
+    await Promise.allSettled([...cancellers].map(cancel => cancel()))
     afterStop(await stopTrees([...runningRoots]))
     process.exit(130)
   }
