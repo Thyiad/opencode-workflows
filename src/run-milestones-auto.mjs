@@ -5,7 +5,9 @@
 //      --push.
 //   2. Success: email ✅ with the milestones completed, the commits pushed and
 //      the time spent.
-//   3. Failure: start headless Claude Code (`claude -p`) on the failure. It
+//   3. Failure: hand the failure to a headless coding agent, the fixer (see
+//      fixer.mjs: Kimi Code `kimi -p` by default, Claude Code `claude -p` with
+//      --fixer claude). It
 //      investigates, fixes what it safely can and answers with a structured
 //      decision, on which this script re-runs the runner:
 //        accept   only the environment was at fault and no file changed since
@@ -14,50 +16,51 @@
 //                 runner's acceptance is the first complete run (the agents run
 //                 focused checks only), so a failure there counts as a defect
 //                 until the log proves an environment cause
-//        review   Claude changed code: STATUS is cleared and the runner re-runs
+//        review   the fixer changed code: STATUS is cleared and the runner re-runs
 //                 with --review, so the opencode reviewer re-reviews everything
 //        resume   the implementation is unfinished: STATUS cleared, --resume
 //        give-up  stop
 //      At most --fix-rounds rounds per milestone (default 2); a later round
-//      resumes the same Claude session with the new failure.
-//      Fixed: the runner commits and pushes, email ✅ with what Claude fixed.
+//      resumes the same session with the new failure.
+//      Fixed: the runner commits and pushes, email ✅ with what the fixer fixed.
 //      Not fixed: email ❌ with the root cause and what the user has to do,
-//      then (in a terminal) reopen that Claude session with Remote Control, so
-//      the user can take over at this computer or from the Claude app.
+//      then hand the session over: Kimi makes sure Remote Control (`kimi rc`)
+//      runs, puts its link in the mail and has the session summarize what the
+//      user must decide; Claude (in a terminal) reopens the session with Remote
+//      Control. Either way the user takes over at this computer or the phone.
 //
-// Success is read from git, never from Claude's words: every milestone in scope
+// Success is read from git, never from the fixer's words: every milestone in scope
 // must have STATUS=APPROVED committed in HEAD, and HEAD must equal its
-// upstream. Claude never commits or pushes; the runner does both after its own
+// upstream. The fixer never commits or pushes; the runner does both after its own
 // acceptance run. `accept` is downgraded to `review` when the working tree
-// changed during Claude's round, so no change reaches a commit unreviewed.
+// changed during the fixer's round, so no change reaches a commit unreviewed.
 //
 //   run-milestones-auto --only 23
 //   run-milestones-auto --only 23,24            # exactly these two
 //   run-milestones-auto --from 23 --to 26 --fix-rounds 1
 //
 // Own options; everything else is passed to the runner:
-//   --fix-rounds <n>              Claude rounds per milestone (default 2; 0 = never)
-//   --claude-timeout-minutes <n>  one Claude round (default 60)
+//   --fixer kimi|claude           who fixes failures (default kimi, or OPENCODE_WORKFLOWS_FIXER)
+//   --fix-rounds <n>              fixer rounds per milestone (default 2; 0 = never)
+//   --claude-timeout-minutes <n>  one fixer round (default 60; the name predates --fixer)
 //   --notify-config <file>        mail settings (default ~/.opencode-workflows/notify.env)
-//   --no-handover                 do not reopen the Claude session after giving up
+//   --no-handover                 do not hand the session over after giving up
 //   -h, --help                    usage (USAGE below, in Chinese for the user)
 // --dry-run and --report only call the runner.
 //
 // Mail settings: see notify-mail.mjs. They are read here and passed to
 // the mailer only, never put into process.env, so neither the runner, opencode
-// nor Claude can see them. Without the file everything runs, without email.
+// nor the fixer can see them. Without the file everything runs, without email.
 //
-// Claude: see claude.mjs (version, login, CLAUDE_BIN).
+// The fixers: see kimi.mjs and claude.mjs (version, login, KIMI_BIN, CLAUDE_BIN).
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  canHandover, checkClaude, claudeArgs as claudeArgsFor, decisionSchema, handover as handoverSession, parseClaudeOutput as parseClaudeOutputFor,
-  runClaude as runClaudeIn, sessionLines,
-} from './claude.mjs'
+import { claudeArgs as claudeArgsFor, decisionSchema, parseClaudeOutput as parseClaudeOutputFor, sessionLines as claudeSessionLines } from './claude.mjs'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
+import { fixerFor, fixerId } from './fixer.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { continueSelection, formatDuration, killTree, listMilestones, milestoneTitle, protectedBranch, selectMilestones, statusOf, stopTrees, summarizeTimings, targetOf } from './run-milestones.mjs'
 
@@ -75,11 +78,13 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
 
 在当前仓库无人值守地跑 run-milestones（总是带 --push），结束后发邮件：
   成功       邮件「✅ 成功」：完成的里程碑、推送的提交、耗时
-  失败       交给 Claude Code（claude -p）分析修复，按它的结论重跑驱动脚本：
+  失败       交给兜底 agent（默认 Kimi Code，--fixer claude 用 Claude Code）分析修复，按它的结论重跑驱动脚本：
                accept 重新验收 / review 重新审查 / resume 继续实现 / give-up 放弃
-    修好了   驱动脚本重新验收、提交并推送，邮件「✅ 成功（Claude 修复后）」写明 Claude 做了什么
-    没修好   邮件「❌ 失败：根因」写明你要做什么；终端里随后用 Remote Control 打开那个
-             Claude 会话，电脑上直接接手，或在手机 Claude App → Code 里接手
+    修好了   驱动脚本重新验收、提交并推送，邮件「✅ 成功（Kimi 修复后）」写明它做了什么
+    没修好   邮件「❌ 失败：根因」写明你要做什么，然后把会话交给你：
+             Kimi：确保 Kimi Remote Control（kimi rc）在后台运行，邮件里附手机链接，会话里整理好要你决定的事；
+                   手机浏览器打开链接接手，或电脑上 kimi -r <会话 ID> / Kimi Code 桌面版接手
+             Claude：终端里用 Remote Control 打开那个会话，电脑上直接接手，或在手机 Claude App → Code 里接手
   是否成功只看 git：范围内每个里程碑的 STATUS 在 HEAD 里是 APPROVED，且 HEAD 已推送。
 
 驱动脚本的参数（原样转给 run-milestones.mjs，见它开头的注释）：
@@ -88,10 +93,11 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   --dry-run、--report 只调用驱动脚本，不修复、不发邮件
 
 本脚本的参数：
-  --fix-rounds <n>              每个里程碑最多几轮 Claude 修复（默认 2；0 = 不修，只发邮件）
-  --claude-timeout-minutes <n>  一轮 Claude 的时间上限（默认 60）
+  --fixer kimi|claude           谁来兜底修复（默认 kimi；也可以设环境变量 OPENCODE_WORKFLOWS_FIXER）
+  --fix-rounds <n>              每个里程碑最多几轮修复（默认 2；0 = 不修，只发邮件）
+  --claude-timeout-minutes <n>  一轮修复的时间上限（默认 60；Kimi 也用这个参数）
   --notify-config <文件>        邮件配置（默认 ~/.opencode-workflows/notify.env）
-  --no-handover                 放弃后不在终端里打开 Claude 会话
+  --no-handover                 放弃后不把会话交给你（不启动 Remote Control / 不在终端里打开会话）
   -h, --help                    显示本说明
 
 例子：
@@ -107,20 +113,23 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   试发一封：opencode-workflows-mail --test
 没有这个文件时照常运行，只是不发邮件。
 
+Kimi：需要 Kimi Code CLI 2.6.0 或更高并已登录（npm install -g @moonshot-ai/kimi-code，再 kimi login；
+和 Kimi Code 桌面版共用登录）；手机接管（Remote Control）需要 Kimi 付费会员。
 Claude：需要 Claude Code 2.1.259 或更高并已登录；手机接管（Remote Control）需要用 claude.ai
-订阅账号登录，不能用 API key。每一轮的提示词和输出在 .milestone-logs/claude-*.log。
+订阅账号登录，不能用 API key。每一轮的提示词、输出和结论在 .milestone-logs/kimi-*（或 claude-*）。
 详见根 README「无人值守跑里程碑」。
 `
 
 export function parseArgs(argv) {
-  const options = { fixRounds: 2, claudeTimeoutMinutes: 60, notifyConfig: DEFAULT_CONFIG_FILE, handover: true, help: false, runnerArgs: [] }
+  const options = { fixer: fixerId(), fixRounds: 2, claudeTimeoutMinutes: 60, notifyConfig: DEFAULT_CONFIG_FILE, handover: true, help: false, runnerArgs: [] }
   const value = index => {
     if (argv[index] === undefined) throw new Error(`${argv[index - 1]} 需要一个值`)
     return argv[index]
   }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
-    if (arg === '--fix-rounds') options.fixRounds = Number(value(++index))
+    if (arg === '--fixer') options.fixer = fixerId(value(++index))
+    else if (arg === '--fix-rounds') options.fixRounds = Number(value(++index))
     else if (arg === '--claude-timeout-minutes') options.claudeTimeoutMinutes = Number(value(++index))
     else if (arg === '--notify-config') options.notifyConfig = resolve(value(++index))
     else if (arg === '--no-handover') options.handover = false
@@ -216,7 +225,8 @@ export function fixRules({ root, rootConfig, target, targetConfig = null }) {
 // The prompt of the first round. Later rounds resume the same session and get
 // followUpPrompt() instead.
 export function fixPrompt(context) {
-  const { milestone, target, round, maxRounds, runnerCommand, repoRoot, runnerPath = 'run-milestones.mjs', protectedDocs = [], machineNotes = [] } = context
+  const { milestone, target, round, maxRounds, runnerCommand, repoRoot, runnerPath = 'run-milestones.mjs', protectedDocs = [], machineNotes = [],
+    takeoverWhere = 'from this computer or the Claude app' } = context
   const protectedList = ['specs/**/plan.md', 'specs/00-conventions.md', ...protectedDocs].map(item => `\`${item}\``)
   return [
     `# Unattended milestone fix: ${milestone.name}`,
@@ -243,7 +253,7 @@ export function fixPrompt(context) {
     '- `resume`: the implementation itself is unfinished (the agent timed out, crashed or stopped before completing plan.md). The wrapper clears STATUS and re-runs with `--resume`; a fresh agent finishes the work. Do not implement the rest of the plan yourself.',
     '- `give-up`: you cannot fix it safely, or the fix needs the user: a decision, a credential, a desktop application to close, a system or security setting, a conflict between plan.md and reality. Put the exact steps in `userActions`.',
     '',
-    `This is round ${round} of at most ${maxRounds}. After the last round the user takes over this very session, from this computer or the Claude app.`,
+    `This is round ${round} of at most ${maxRounds}. After the last round the user takes over this very session, ${takeoverWhere}.`,
     '',
     '## Rules',
     '',
@@ -293,7 +303,7 @@ const time = ms => new Date(ms).toLocaleString('zh-CN', { hour12: false })
 function timingLines(report) {
   const lines = report.timings.rows.map(row => `  ${row.milestone}  ${row.attempts} 次  实现与审查 ${formatDuration(row.agentMs)}  验收 ${formatDuration(row.acceptanceMs)}  合计 ${formatDuration(row.totalMs)}  ${resultLabel[row.result] ?? row.result}`)
   const claudeMs = report.rounds.reduce((sum, round) => sum + round.durationMs, 0)
-  if (report.rounds.length) lines.push(`  Claude 分析修复 ${report.rounds.length} 轮，${formatDuration(claudeMs)}`)
+  if (report.rounds.length) lines.push(`  ${report.fixer ?? 'Claude'} 分析修复 ${report.rounds.length} 轮，${formatDuration(claudeMs)}`)
   lines.push(`  总用时 ${formatDuration(report.finishedAt - report.startedAt)}（${time(report.startedAt)} → ${time(report.finishedAt)}）`)
   return lines
 }
@@ -327,11 +337,12 @@ function roundLines(rounds) {
 }
 
 export function successReport(report) {
+  const who = report.fixer ?? 'Claude'
   const done = report.completed.length ? report.completed : report.scope
-  const subject = `${report.mailTag ?? DEFAULT_MAIL_TAG} ${label(done)} ✅ 成功${report.rounds.length ? '（Claude 修复后）' : ''}`
+  const subject = `${report.mailTag ?? DEFAULT_MAIL_TAG} ${label(done)} ✅ 成功${report.rounds.length ? `（${who} 修复后）` : ''}`
   const lines = [
     report.completed.length
-      ? `里程碑已完成并推送（分支 ${report.branch}）。${report.rounds.length ? '中途失败过，Claude 修复后通过了驱动脚本自己的验收。' : ''}`
+      ? `里程碑已完成并推送（分支 ${report.branch}）。${report.rounds.length ? `中途失败过，${who} 修复后通过了驱动脚本自己的验收。` : ''}`
       : `范围内的里程碑都已完成，本次没有需要执行的（分支 ${report.branch}）。`,
     '',
   ]
@@ -341,15 +352,16 @@ export function successReport(report) {
     lines.push('')
   }
   if (report.commits.length) lines.push(...commitLines(report), '')
-  if (report.rounds.length) lines.push('Claude 修复了什么：', ...roundLines(report.rounds), '')
+  if (report.rounds.length) lines.push(`${who} 修复了什么：`, ...roundLines(report.rounds), '')
   lines.push('耗时（本次运行的全部尝试）：', ...timingLines(report), '', `命令：${report.command}`)
   return { subject, text: `${lines.join('\n')}\n` }
 }
 
 export function failureReport(report) {
   const { failed, rounds, session } = report
+  const who = report.fixer ?? 'Claude'
   const lastDecision = rounds.findLast(round => round.milestone === failed.milestone?.name)?.decision ?? null
-  // Claude's verdict, else the runner's own "✗" line, else why the wrapper stopped.
+  // The fixer's verdict, else the runner's own "✗" line, else why the wrapper stopped.
   const cause = lastDecision?.rootCause ?? failed.message ?? report.reason ?? '未知原因'
   const resumeCommand = failed.milestone
     ? `run-milestones-auto ${continueSelection(report.scope.map(item => item.number), failed.milestone.number, report.restricted)}`
@@ -357,7 +369,7 @@ export function failureReport(report) {
   const subject = `${report.mailTag ?? DEFAULT_MAIL_TAG} ${label(failed.milestone ? [failed.milestone] : report.scope)} ❌ 失败：${oneLine(cause)}`
   const lines = [
     failed.milestone
-      ? `${failed.milestone.title}（${failed.milestone.rel}）没有完成，${rounds.length ? 'Claude 没能修好，' : ''}需要你处理。`
+      ? `${failed.milestone.title}（${failed.milestone.rel}）没有完成，${rounds.length ? `${who} 没能修好，` : ''}需要你处理。`
       : '里程碑驱动脚本在开始里程碑之前就失败了，需要你处理。',
     '',
     `根因：${cause}`,
@@ -371,11 +383,11 @@ export function failureReport(report) {
   else lines.push('  按上面的原因和下面的日志修好，再按「修好后继续」的命令接着跑。')
   lines.push('')
   if (report.details) lines.push('详情：', ...report.details.split('\n').map(line => `  ${line}`), '')
-  if (rounds.length) lines.push('Claude 已经做了：', ...roundLines(rounds), '')
+  if (rounds.length) lines.push(`${who} 已经做了：`, ...roundLines(rounds), '')
   lines.push('日志：')
   if (failed.runnerLog) lines.push(`  驱动脚本：${failed.runnerLog}`)
   lines.push(`  耗时记录：${join(report.repoRoot, '.milestone-logs', 'timings.jsonl')}`, '')
-  if (session) lines.push(...sessionLines({ session, handedOver: report.handover, cwd: report.repoRoot }), '')
+  if (session) lines.push(...(report.sessionLines ?? claudeSessionLines)({ session, handedOver: report.handover, cwd: report.repoRoot }), '')
   lines.push(`修好后继续：${resumeCommand}`)
   if (failed.milestone) lines.push('  （STATUS 已是 APPROVED 时直接重新验收；实现已完成、只差审查时加 --review；接着未完成的实现做加 --resume）')
   lines.push('')
@@ -403,6 +415,7 @@ export async function autoRun(options, deps) {
   const doneAtStart = new Set(scope.filter(item => deps.status(item) === 'done').map(item => item.name))
   const timingsMark = deps.timingsMark()
   const handoverPossible = options.handover && deps.canHandover()
+  const who = deps.fixerName ?? 'Claude'
   const rounds = []
   const sessions = new Map()
   let mode = null
@@ -413,6 +426,8 @@ export async function autoRun(options, deps) {
     const failedName = extra.failed?.milestone?.name
     const session = failedName ? sessions.get(failedName) : null
     const liveSession = session?.started ? session : null
+    // Before the mail, which carries what it sets up (Kimi: the Remote Control link).
+    if (outcome === 'failure' && liveSession && handoverPossible && deps.prepareHandover) await deps.prepareHandover(liveSession)
     const report = {
       command: deps.command, repoRoot: deps.repoRoot, mailTag: deps.mailTag, branch: deps.branch(), scope, rounds, startedAt, finishedAt: deps.now(),
       completed: scope.filter(item => !doneAtStart.has(item.name) && deps.status(item) === 'done'),
@@ -421,6 +436,7 @@ export async function autoRun(options, deps) {
         .filter(entry => entry.lines.length),
       timings: summarizeTimings(deps.timingsSince(timingsMark)),
       session: liveSession, handover: Boolean(liveSession && handoverPossible), restricted: isRestricted(options.runnerArgs),
+      fixer: who, sessionLines: deps.sessionLines,
       ...extra,
     }
     const { subject, text } = outcome === 'success' ? successReport(report) : failureReport(report)
@@ -487,11 +503,11 @@ export async function autoRun(options, deps) {
     const runnerLog = milestone ? deps.runnerLog(milestone.name) : null
     const failed = { milestone, message: failure.message, runnerLog: runnerLog?.path ?? null }
     if (!milestone) {
-      return deliver('failure', { failed, reason: '驱动脚本在开始里程碑之前就失败了（参数、环境或工具的问题），没有调用 Claude。' })
+      return deliver('failure', { failed, reason: `驱动脚本在开始里程碑之前就失败了（参数、环境或工具的问题），没有调用 ${who}。` })
     }
     const previous = rounds.filter(round => round.milestone === milestone.name)
     if (previous.length >= options.fixRounds) {
-      return deliver('failure', { failed, reason: options.fixRounds === 0 ? '自动修复已关闭（--fix-rounds 0）。' : `Claude 修复 ${previous.length} 轮后仍然失败。` })
+      return deliver('failure', { failed, reason: options.fixRounds === 0 ? '自动修复已关闭（--fix-rounds 0）。' : `${who} 修复 ${previous.length} 轮后仍然失败。` })
     }
 
     let session = sessions.get(milestone.name)
@@ -508,10 +524,12 @@ export async function autoRun(options, deps) {
       statusPath: `${target.spec}/STATUS`, workingStatus: deps.workingStatus(milestone),
       attempts: deps.attemptsOf(milestone.name), tail: lastRun.tail.split(/\r?\n/u).slice(-60).join('\n'),
       gitStatus: deps.gitStatus(target.cwd),
+      ...(deps.takeoverWhere ? { takeoverWhere: deps.takeoverWhere } : {}),
     }
     const before = deps.fingerprint(milestone)
     const claudeStarted = deps.now()
-    deps.log(`\n→ ${milestone.name} 失败，交给 Claude 分析修复（第 ${context.round}/${options.fixRounds} 轮，会话 ${session.id}）……\n`)
+    const sessionLabel = deps.idAfterFirstRound && !session.started ? '新会话' : `会话 ${session.id}`
+    deps.log(`\n→ ${milestone.name} 失败，交给 ${who} 分析修复（第 ${context.round}/${options.fixRounds} 轮，${sessionLabel}）……\n`)
     const answer = await deps.runClaude({
       prompt: session.started ? followUpPrompt(context) : fixPrompt(context),
       sessionId: session.id, resume: session.started, name: `M${Number(milestone.number)} 自动修复`,
@@ -525,22 +543,22 @@ export async function autoRun(options, deps) {
     }
     rounds.push(round)
     if (deps.interrupted()) return { outcome: 'interrupted' }
-    if (answer.error) return deliver('failure', { failed, reason: `Claude 没有给出可用的结论：${answer.error}` })
+    if (answer.error) return deliver('failure', { failed, reason: `${who} 没有给出可用的结论：${answer.error}` })
 
     let next = answer.decision.next
     if (next === 'give-up') return deliver('failure', { failed })
     if (next === 'accept') {
       if (deps.fingerprint(milestone) !== before) {
         next = 'review'
-        round.note = 'Claude 选择 accept，但这一轮里工作区的文件有改动，改按 review 处理，让审查员复查。'
+        round.note = `${who} 选择 accept，但这一轮里工作区的文件有改动，改按 review 处理，让审查员复查。`
       } else if (deps.workingStatus(milestone) !== 'APPROVED') {
-        return deliver('failure', { failed, reason: `Claude 选择 accept，但 ${context.statusPath} 不是 APPROVED。` })
+        return deliver('failure', { failed, reason: `${who} 选择 accept，但 ${context.statusPath} 不是 APPROVED。` })
       }
     }
     if (next !== 'accept') deps.clearStatus(milestone)
     round.applied = next
     mode = next
-    deps.log(`\n→ Claude 结论：${nextLabel[next]}。重新运行里程碑驱动脚本……\n`)
+    deps.log(`\n→ ${who} 结论：${nextLabel[next]}。重新运行里程碑驱动脚本……\n`)
   }
 }
 
@@ -596,14 +614,14 @@ function runRunner(args) {
   })
 }
 
-function runClaude({ prompt, sessionId, resume, name, milestone, addDirs, timeoutMs }) {
+function runFixer(fixer, { prompt, sessionId, resume, name, milestone, addDirs, timeoutMs }) {
   // Not "<milestone>-…": the runner takes the newest such log as the
   // interrupted run's log for --resume.
-  const logFile = join(logsDir, `claude-${milestone.name}-${new Date().toISOString().replace(/[:.]/gu, '-')}.log`)
-  return runClaudeIn({ prompt, sessionId, resume, name, addDirs, timeoutMs, cwd: root, logFile, nexts: DECISIONS, onChild: child => track(child, 'claude') })
+  const logFile = join(logsDir, `${fixer.id}-${milestone.name}-${new Date().toISOString().replace(/[:.]/gu, '-')}.log`)
+  return fixer.run({ prompt, sessionId, resume, name, addDirs, timeoutMs, cwd: root, logFile, nexts: DECISIONS, onChild: child => track(child, 'claude') })
 }
 
-function createDeps(mailConfig, command, config) {
+function createDeps(mailConfig, command, config, fixer) {
   const repoOf = milestone => targetOf(milestone).cwd
   return {
     command, repoRoot: root, runnerPath: runnerScript, mailTag: `[${config.name}]`,
@@ -663,9 +681,14 @@ function createDeps(mailConfig, command, config) {
       return file ? { path: join(logsDir, file), bytes: statSync(join(logsDir, file)).size } : null
     },
     runRunner,
-    runClaude,
+    runClaude: args => runFixer(fixer, args),
+    fixerName: fixer.name,
+    takeoverWhere: fixer.takeoverWhere,
+    idAfterFirstRound: fixer.id === 'kimi',
+    prepareHandover: session => fixer.prepareHandover(session, root, logsDir),
+    sessionLines: fixer.sessionLines,
     interrupted: () => interrupted,
-    canHandover,
+    canHandover: fixer.canHandover,
     sendMail: mailConfig ? (subject, text) => sendMail(mailConfig, { subject, text }) : null,
     log: text => process.stdout.write(text),
   }
@@ -673,7 +696,7 @@ function createDeps(mailConfig, command, config) {
 
 // On Windows, Ctrl+C reaches every process on the console; on Unix the runner
 // shares this process group. Either way the runner stops opencode and records
-// the interrupted attempt itself, so wait for it; Claude is simply stopped.
+// the interrupted attempt itself, so wait for it; the fixer is simply stopped.
 function installInterruptHandler() {
   const handler = async signal => {
     if (handingOver) return
@@ -689,11 +712,6 @@ function installInterruptHandler() {
     }
   }
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(signal, handler)
-}
-
-function handover(session) {
-  handingOver = true
-  return handoverSession(session, root)
 }
 
 async function main() {
@@ -713,17 +731,23 @@ async function main() {
   } catch (error) {
     process.stderr.write(`⚠ ${error.message}。本次不发邮件。\n`)
   }
+  const fixer = fixerFor(options.fixer)
+  process.stdout.write(`兜底 agent：${fixer.product}\n`)
   if (options.fixRounds > 0) {
-    const problem = checkClaude()
+    const problem = fixer.check()
     if (problem) process.stderr.write(`⚠ ${problem}。失败时将无法自动修复。\n`)
   }
   const config = loadConfig(root)
   installInterruptHandler()
   const command = `run-milestones-auto ${argv.join(' ')}`.trim()
-  const result = await autoRun(options, createDeps(mailConfig, command, config))
+  const result = await autoRun(options, createDeps(mailConfig, command, config, fixer))
   if (result.outcome === 'interrupted') process.exit(130)
   if (result.outcome === 'success') process.exit(0)
-  if (result.handover) await handover(result.handover)
+  if (result.handover) {
+    // Claude takes this terminal over; Kimi's round is headless and Ctrl+C may stop it.
+    handingOver = fixer.interactiveHandover
+    await fixer.handover(result.handover, root)
+  }
   process.exit(1)
 }
 

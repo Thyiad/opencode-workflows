@@ -6,6 +6,7 @@ import {
   parseClaudeOutput, parseFailure, resolveClaudeBin, runnerArgsFor,
   fixRules,
 } from '../src/run-milestones-auto.mjs'
+import { sessionLines as kimiSessionLines } from '../src/kimi.mjs'
 
 const M21 = { number: '21', name: '21-maintenance', rel: 'specs/21-maintenance', title: 'M21：系统维护' }
 const M22 = { number: '22', name: '22-dsh-0.2.0', rel: 'specs/22-dsh-0.2.0', title: 'M22：DSH 升级到 0.2.0-rc.2' }
@@ -168,6 +169,26 @@ test('give-up: failure email with root cause, user actions, logs and how to take
   assert.match(text, /电脑：在 \/repo 运行 claude --resume session-1/u)
   // The run was --only 22: carrying on with "--from 22" would run past it.
   assert.match(text, /修好后继续：run-milestones-auto --only 22\n/u)
+})
+
+test('Kimi as the fixer: its own session id, the phone link prepared before the mail, its takeover lines', async () => {
+  const { deps, calls } = world({ runs: ['fail'], answers: [{ decision: decision('give-up'), sessionId: 'session_real' }] })
+  const prepared = []
+  Object.assign(deps, {
+    fixerName: 'Kimi', idAfterFirstRound: true, takeoverWhere: 'from this computer or from their phone through Kimi Code Remote Control',
+    prepareHandover: async session => { prepared.push(session.id); session.remoteUrl = 'https://rc.example/devices/x/' },
+    sessionLines: kimiSessionLines,
+  })
+  const result = await autoRun(only22(), deps)
+  assert.equal(result.outcome, 'failure')
+  assert.equal(result.handover.id, 'session_real')
+  assert.deepEqual(prepared, ['session_real'])
+  assert.match(calls.log, /失败，交给 Kimi 分析修复（第 1\/2 轮，新会话）/u)
+  assert.match(calls.claude[0].prompt, /through Kimi Code Remote Control/u)
+  const [{ text }] = calls.mail
+  assert.match(text, /Kimi 修复 1 轮后仍然失败|Kimi 分析修复 1 轮/u)
+  assert.match(text, /接管 Kimi 会话（会话 ID session_real）[\s\S]*手机：打开 https:\/\/rc\.example\/devices\/x\/[\s\S]*电脑：在 \/repo 运行 kimi -r session_real/u)
+  assert.doesNotMatch(text, /claude --resume/u)
 })
 
 test('the failure email keeps a --from run open-ended and a restricted run inside its selection', async () => {
@@ -341,6 +362,9 @@ test('own options are split from the runner arguments', () => {
   assert.equal(options.fixRounds, 1)
   assert.equal(options.claudeTimeoutMinutes, 30)
   assert.equal(options.handover, false)
+  assert.equal(parseArgs(['--only', '22', '--fixer', 'Claude']).fixer, 'claude')
+  assert.deepEqual(parseArgs(['--only', '22', '--fixer', 'kimi']).runnerArgs, ['--only', '22'])
+  assert.throws(() => parseArgs(['--only', '22', '--fixer', 'codex']), /--fixer 只能是 kimi 或 claude/u)
   assert.equal(parseArgs(['-h']).help, true)
   assert.throws(() => parseArgs(['--fix-rounds', '-1']), /非负整数/u)
   assert.throws(() => parseArgs(['--notify-config']), /需要一个值/u)

@@ -4,9 +4,9 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `refine-plan` | 让 opencode 的 `/refine-plan` 自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先让 Claude Code 处理，再发邮件 |
+| `refine-plan` | 让 opencode 的 `/refine-plan` 自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先让兜底 agent（默认 Kimi Code）处理，再发邮件 |
 | `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：opencode 实现 → 独立审查 → 统一执行完整验收 → 提交 |
-| `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让 Claude Code 无人值守地分析修复 |
+| `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让兜底 agent（默认 Kimi Code）无人值守地分析修复 |
 | `refine-and-run` | 从初版 plan 到提交的代码：先用 `refine-plan` 评审选中的全部 plan 并提交，全部通过后再 `run-milestones-auto`；有 plan 需要你就不写代码 |
 | `run-gated-stages` | 按流水线文件分阶段跑 `run-milestones-auto`，阶段之间做安全评审和收尾检查 |
 | `opencode-workflows-mail` | 发一封测试邮件，确认邮件通知配好了 |
@@ -15,7 +15,7 @@
 
 ## 安装成全局命令
 
-需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的自动处理和 `run-gated-stages` 的安全评审还需要 Claude Code（2.1.259 或更高，已登录；没有时照常运行，只是不自动处理）。
+需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的自动处理需要一个兜底 agent：默认 Kimi Code CLI（2.6.0 或更高，已登录），也可以换回 Claude Code（见下面「兜底 agent」）；没有时照常运行，只是不自动处理。`run-gated-stages` 的安全评审仍然用 Claude Code（2.1.259 或更高，已登录）。
 
 ```bash
 git clone git@gitee.com:Thyiad/opencode-workflows.git
@@ -36,6 +36,26 @@ refine-plan --help
 
 这个包没有任何依赖，不需要 `npm install`。
 
+## 兜底 agent：Kimi Code 或 Claude Code
+
+无人值守的命令出问题时，先交给一个兜底 agent 无头跑一轮（分析、能修的修掉、给出结构化结论），还需要你时发邮件并把它的会话交给你，在电脑或手机上接着指挥。默认用 Kimi Code，`--fixer claude`（或环境变量 `OPENCODE_WORKFLOWS_FIXER=claude`）换回 Claude Code。`refine-and-run` 的 `--fixer` 同时给评审和实现两边。
+
+**Kimi Code**（默认）：
+
+```bash
+curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash   # 或 npm install -g @moonshot-ai/kimi-code（Node 22.19 或更高）
+kimi login                                                      # 和 Kimi Code 桌面版共用登录，桌面版登过就不用再登
+```
+
+- 每一轮是 `kimi -p`：提示词写在日志目录的 `kimi-*.prompt.md`，结论由 Kimi 写进旁边的 `kimi-*.decision.json`，输出在 `kimi-*.log`。后续轮次用 `--session` 续接同一个会话。
+- 需要你时：先确保这台电脑上有 Kimi Remote Control 在运行（Kimi Code 桌面版开着 Remote Control 时直接用它，否则在后台启动 `kimi rc`），邮件里附上手机链接；再让会话自己整理一条「需要你决定的事」，最后在终端打印接管方式。手机浏览器打开链接、登录同一个 Kimi 账号、选这台电脑，在会话列表里找到这个会话接着聊；电脑上用 `kimi -r <会话 ID>` 或桌面版的会话列表。同一个会话一次只在一处打开。
+- Remote Control 需要 Kimi 付费会员；电脑关机、休眠或断网时手机连不上。后台启动的 `kimi rc` 在命令结束后继续运行（这样你随时能接手），不需要了就结束它：`kill $(node -p "require(require('os').homedir() + '/.kimi-code/server/rc.json').pid")`。
+- `KIMI_BIN` 指定 kimi 的路径，`KIMI_CODE_HOME` 指定它的数据目录（默认 `~/.kimi-code`）。
+
+**Claude Code**（`--fixer claude`）：需要 2.1.259 或更高并已登录；每一轮是带 `--json-schema` 的 `claude -p`。需要你时在终端里用 Remote Control 打开那个会话，电脑上直接接手，或在手机 Claude App → Code 里接手（需要 claude.ai 订阅账号登录，不能用 API key）。
+
+`--claude-timeout-minutes`（一轮的时间上限）、`--fix-rounds`、`--no-handover` 对两者都适用。
+
 ## 让一个仓库接入
 
 1. **opencode 的命令和 agent**：把 [`examples/.opencode/`](examples/.opencode/) 整个复制到仓库根目录：
@@ -54,8 +74,8 @@ refine-plan --help
    | `name` | 邮件标题里的标签、发件人名称 | 仓库目录名 |
    | `commitScope` | 里程碑提交使用的 scope，例如 `asset`，生成 `feat(asset): …`；跨仓库提交使用目标仓库自己的配置 | 本仓库用 `MNN`，跨仓库不带 scope |
    | `requiredEnv` | 跑里程碑前必须设置的环境变量：`{ "变量名": "说明" }` | 无 |
-   | `protectedDocs` | 无人值守的 Claude 修复和安全评审不许改的文档（另外总是保护 `specs/**/plan.md`、`specs/00-conventions.md`） | 无 |
-   | `machineNotes` | 告诉无人值守的 Claude 的本机情况（已知的环境问题和处理办法） | 无 |
+   | `protectedDocs` | 无人值守的兜底修复和安全评审不许改的文档（另外总是保护 `specs/**/plan.md`、`specs/00-conventions.md`） | 无 |
+   | `machineNotes` | 告诉无人值守的兜底 agent 的本机情况（已知的环境问题和处理办法） | 无 |
    | `pipelinesDir` | `run-gated-stages` 找流水线文件的目录 | `scripts/pipelines` |
 
 3. **规格目录**：`specs/00-conventions.md` 写所有规格共用的约定；每个规格一个目录 `specs/NN-<名字>/`，`NN` 至少两位、递增（`01`…`99`，之后 `100`…），里面是 `plan.md`。`plan.md` 的第一个 `# ` 标题是名称（`# M12：…`），必须有一节 `## 验收命令`，里面一个 ```` ```bash ```` 代码块，每行一条完整的命令。实现通过后 implementer 写入 `STATUS`（`APPROVED`），`run-milestones` 据此进入最终验收，全部通过才提交；STATUS 本身不代表最终验收成功。
@@ -85,7 +105,8 @@ refine-and-run --only 35,36                  # 先评审 M35、M36 的 plan，�
 refine-and-run --from 35 --to 37 --dry-run   # 看每个里程碑要做什么
 
 run-milestones --dry-run                     # 列出各里程碑的状态
-run-milestones-auto --only 35                # 实现 M35，失败时 Claude 修复，结束发邮件
+run-milestones-auto --only 35                # 实现 M35，失败时 Kimi 修复，结束发邮件
+run-milestones-auto --only 35 --fixer claude # 同上，改用 Claude 兜底
 run-milestones-auto --from 35 --to 37
 run-gated-stages --pipeline oauth --dry-run
 ```
@@ -100,7 +121,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 
 收尾检查（无人值守和交互两种入口都做）：改动只限范围内的文档、每轮评审前都用 `--check` 记录了文档版本、通过的正是当前内容、轮次没有超限、验收命令能解析。结果写进规格目录的 `refine-report.md`；过程记录在 `.plan-refine-logs/`。不提交。
 
-需要你处理时——运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题——先交给 Claude Code（`claude -p`）处理一轮（`--fix-rounds`，默认 1；0 不处理）。Claude 只能改范围内的文档：能从代码、约定和需求文档里找到答案的阻塞问题它直接改，然后**重新评审一遍**（新的 opencode 会话，从第 1 轮开始，所以评审员也会复核 Claude 的修改）；真正要你决定的事它不替你决定，只把每个问题整理成选项和推荐写进邮件。改了范围以外的文件就停下，不再评审。还需要你时发邮件，并在终端里用 Remote Control 打开那个 Claude 会话（打开时自动发第一条消息，请它简短交代要你决定的问题、选项和建议，不用往上翻调查过程）：电脑上直接接手，或在手机 Claude App → Code 里接手；处理好后按邮件里「处理好后继续」的命令重跑。批量时每个规格各自处理，汇总邮件里列出每个要接管的会话，终端里打开第一个。`--accept-decisions` 让「需人工决定」的问题不再拦住通过（你做完决定、写进 plan 后重跑时用），`--no-handover` 不打开会话。Claude 处理过时，`refine-report.md` 末尾多一节「无人值守 Claude 的处理」，并列出之前各次运行的记录目录。
+需要你处理时——运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题——先交给兜底 agent（默认 Kimi Code 的 `kimi -p`，`--fixer claude` 用 `claude -p`，见上面「兜底 agent」）处理一轮（`--fix-rounds`，默认 1；0 不处理）。它只能改范围内的文档：能从代码、约定和需求文档里找到答案的阻塞问题它直接改，然后**重新评审一遍**（新的 opencode 会话，从第 1 轮开始，所以评审员也会复核它的修改）；真正要你决定的事它不替你决定，只把每个问题整理成选项和推荐写进邮件。改了范围以外的文件就停下，不再评审。还需要你时发邮件并把会话交给你：Kimi 在邮件里附 Remote Control 的手机链接，Claude 在终端里用 Remote Control 打开会话；两者都会先让会话简短交代要你决定的问题、选项和建议，不用往上翻调查过程；处理好后按邮件里「处理好后继续」的命令重跑。批量时每个规格各自处理，汇总邮件里列出每个要接管的会话，终端里打开第一个。`--accept-decisions` 让「需人工决定」的问题不再拦住通过（你做完决定、写进 plan 后重跑时用），`--no-handover` 不打开会话。兜底 agent 处理过时，`refine-report.md` 末尾多一节「无人值守 Kimi 的处理」（或 Claude），并列出之前各次运行的记录目录。
 
 退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题，1 运行失败。
 
@@ -112,7 +133,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 2. 评审通过的 plan 逐个提交：`plan.md`、`--also` 的文档和 `refine-report.md`，提交信息 `docs(M35): 完善 plan：…`，跨仓库占位在目标仓库里提交。只提交评审时的版本：评审之后又改过（比如接管会话时）的不提交，下次重新评审；
 3. **全部 plan 就绪后才写代码**：用同样的选择跑一次 `run-milestones-auto`，实现、审查、验收、提交并推送。
 
-有 plan 需要你处理时，refine-plan 照常处理（Claude 先处理，再发邮件、打开会话），其余 plan 照常评审、提交，但**一行代码都不写**，终端里打印接着跑的命令。实现失败时同样由 run-milestones-auto 处理。重跑同一条命令就接着做：已实现的跳过；`refine-report.md` 已提交、结论是通过、评审时记下的文档版本和现在一致的（之后改过的，提交了也算改过），不再评审；`STATUS` 已存在的直接交给 `run-milestones-auto`。`--skip-refine` 不评审直接实现。
+有 plan 需要你处理时，refine-plan 照常处理（兜底 agent 先处理，再发邮件、交出会话），其余 plan 照常评审、提交，但**一行代码都不写**，终端里打印接着跑的命令。实现失败时同样由 run-milestones-auto 处理。重跑同一条命令就接着做：已实现的跳过；`refine-report.md` 已提交、结论是通过、评审时记下的文档版本和现在一致的（之后改过的，提交了也算改过），不再评审；`STATUS` 已存在的直接交给 `run-milestones-auto`。`--skip-refine` 不评审直接实现。
 
 开始前检查：本仓库或跨仓库的目标仓库在 master/main 上、又没带 `--allow-main` 时直接拒绝，不会先在那里提交 plan；选中的规格目录和 `--also` 的文档以外有未提交的改动时也拒绝（否则评审完才被 `run-milestones` 拒绝），确认属于本次里程碑时加 `--allow-dirty`。plan 提交只包含评审过的文件（评审删掉的文档也一并提交删除），暂存区里别的内容原样留着。有「需人工决定」问题的通过报告，即使你手动提交了，也不算就绪，除非当时或现在带了 `--accept-decisions`。开始写代码前会再检查一遍所有要实现的 plan：本轮的评审改了共用文档、让之前的通过失效时，不写代码，重跑会重新评审。全部已实现但还有没推送的提交时，交给 `run-milestones-auto` 补推送。参数怎么分给两个命令见 `refine-and-run --help`。
 
@@ -120,7 +141,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 
 实现和修复轮次按影响范围跑回归测试、类型检查；共享逻辑扩大到相关包测试，依赖或构建改动补相应构建／打包验证。评审先看代码并定向验证，确认阻塞问题后及时返回，不在每轮重复完整 CI。同类缺陷出现两轮时，要求分析共同根因和算法不变量，补系统性回归覆盖。
 
-`run-milestones` 在启动提示中明确写入 `Final acceptance owner: run-milestones.`。这一模式下，独立 review 和定向验证通过后写 STATUS，把完整验收留给驱动统一执行；驱动仍按顺序执行 plan 中的每条验收命令，任何失败都会阻止提交，STATUS 保留，下次运行跳过 agent、只重新验收。`run-milestones-auto` 把这种失败先当作真实缺陷交给 Claude 分析：改了代码就清掉 STATUS、带 `--review` 重新评审。直接使用 `/implement-plan` 没有这条交接标记时，由 implementer 在审查通过后执行全部验收，再写 STATUS。这项优化不删除验收命令，也不会跳过最终门禁。
+`run-milestones` 在启动提示中明确写入 `Final acceptance owner: run-milestones.`。这一模式下，独立 review 和定向验证通过后写 STATUS，把完整验收留给驱动统一执行；驱动仍按顺序执行 plan 中的每条验收命令，任何失败都会阻止提交，STATUS 保留，下次运行跳过 agent、只重新验收。`run-milestones-auto` 把这种失败先当作真实缺陷交给兜底 agent 分析：改了代码就清掉 STATUS、带 `--review` 重新评审。直接使用 `/implement-plan` 没有这条交接标记时，由 implementer 在审查通过后执行全部验收，再写 STATUS。这项优化不删除验收命令，也不会跳过最终门禁。
 
 每份验证证据应标明命令、结果、代码版本或工作区快照（含相关未跟踪文件）和环境。只复用输入未变的结果；修复后重跑受影响检查。未执行的最终检查要标明待执行，不能宣称通过。review 通过后若再修改代码，需复审变更后的版本。
 
@@ -159,7 +180,7 @@ MAIL_FROM_NAME=opencode-workflows
 opencode-workflows-mail --test
 ```
 
-配置只交给发信模块，不进环境变量，opencode 和 Claude 都读不到。
+配置只交给发信模块，不进环境变量，opencode 和兜底 agent 都读不到。
 
 ## 开发
 

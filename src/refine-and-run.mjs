@@ -3,15 +3,16 @@
 // of the current repository (one, or several with --only/--from/--to):
 //
 //   1. refine-plan reviews every plan that still needs it, one after another
-//      (refine-plan --only …). When one needs the user, refine-plan lets Claude
-//      settle what it can, then mails and hands the Claude session over (see
-//      refine-plan.mjs); the other plans are still reviewed.
+//      (refine-plan --only …). When one needs the user, refine-plan lets the
+//      fixer (Kimi Code by default, or Claude Code) settle what it can, then
+//      mails and hands the session over (see refine-plan.mjs); the other plans
+//      are still reviewed.
 //   2. each approved plan is committed (plan.md, the --also documents and
 //      refine-report.md) in its repository, exactly as it was reviewed: a plan
 //      edited afterwards, during the handover say, is left for the next run.
 //   3. only when every plan in scope is ready, run-milestones-auto implements
 //      them with the same selection: implement, review, accept, commit, push;
-//      its failures are fixed by Claude, mailed and handed over as before.
+//      its failures are fixed by the same fixer, mailed and handed over as before.
 // While any plan still needs the user, no code is written.
 //
 // Running the same command again carries on: an implemented milestone (STATUS
@@ -48,10 +49,11 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 
 从初版 plan 一路到提交的代码，无人值守：
   1. refine-plan 逐个评审、完善选中的 plan。某个 plan 需要你处理时（失败、达到轮次上限、有「需人工决定」
-     的问题），refine-plan 先交给 Claude 处理；还需要你就发邮件、在终端里打开 Claude 会话。其他 plan 照常评审。
+     的问题），refine-plan 先交给兜底 agent（默认 Kimi Code，--fixer claude 用 Claude Code）处理；
+     还需要你就发邮件并把会话交给你（Kimi：手机 Remote Control 链接；Claude：在终端里打开会话）。其他 plan 照常评审。
   2. 评审通过的 plan 逐个提交（plan.md、--also 的文档和 refine-report.md）。
   3. 选中的 plan 全部就绪后，才用同样的选择跑 run-milestones-auto：实现、审查、验收、提交并推送；
-     失败时 Claude 修复，修不好就发邮件、打开会话。
+     失败时兜底 agent 修复，修不好就发邮件、把会话交给你。
   还有 plan 需要你处理时，一行代码都不写。
 处理好后重跑同一条命令（终端里会打印）：已实现的跳过，评审已通过并提交、之后没改过的 plan 不再评审。
 
@@ -62,7 +64,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
   --dry-run                     只列出每个里程碑要做什么
   -h, --help                    显示本说明
 只给 refine-plan：--max-rounds、--also、--accept-decisions
-两边都给：--fix-rounds、--claude-timeout-minutes、--notify-config、--no-handover、
+两边都给：--fixer、--fix-rounds、--claude-timeout-minutes、--notify-config、--no-handover、
           --agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
 
@@ -73,7 +75,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 // Option → whether it takes a value.
 const REFINE_ONLY = new Map([['--max-rounds', true], ['--also', true], ['--accept-decisions', false]])
 const SHARED = new Map([
-  ['--fix-rounds', true], ['--claude-timeout-minutes', true], ['--notify-config', true], ['--no-handover', false],
+  ['--fixer', true], ['--fix-rounds', true], ['--claude-timeout-minutes', true], ['--notify-config', true], ['--no-handover', false],
   ['--agent-timeout-hours', true], ['--stall-minutes', true], ['--stall-cpu-seconds', true],
 ])
 // The options of run-milestones-auto and the runner that take a value; the others are flags.
@@ -279,7 +281,7 @@ function git(args, cwd) {
 function runChild(script, args) {
   process.stdout.write(`\n$ ${basename(script, '.mjs')} ${args.map(arg => (/\s/u.test(arg) ? `"${arg}"` : arg)).join(' ')}\n`)
   return new Promise(resolvePromise => {
-    // In this terminal: the child's handover opens an interactive Claude session here.
+    // In this terminal: with Claude, the child's handover opens an interactive session here.
     const child = spawn(process.execPath, [script, ...args], { cwd: root, stdio: 'inherit', env: process.env })
     children.add(child)
     child.on('close', code => { children.delete(child); resolvePromise(code ?? 1) })

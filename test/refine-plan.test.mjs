@@ -465,7 +465,7 @@ process.stdin.on('end', () => {
   const rounds = env.FAKE_OVER ? max + 1 : max
   for (let n = 1; n <= rounds; n += 1) {
     if (!env.FAKE_SKIP_CHECK) step('--check', run)
-    const fixedByClaude = require('node:fs').readFileSync(spec + '/plan.md', 'utf8').includes('CLAUDE FIXED')
+    const fixedByClaude = /(CLAUDE|KIMI) FIXED/.test(require('node:fs').readFileSync(spec + '/plan.md', 'utf8'))
     const approve = fixedByClaude ? n === 1 : !env.FAKE_LIMIT && !env.FAKE_OVER && n === 2
     const verdict = env.FAKE_BAD_VERDICT ? 'LGTM' : approve ? 'APPROVED' : 'CHANGES_REQUESTED'
     writeFileSync(run + '/round-' + n + '-review.md', verdict + '\\n\\n## 阻塞问题\\n\\n### R' + n + '-1：缺少说明\\n' + (approve ? '\\n## 非阻塞建议\\n\\n- 可以再短一点\\n' : ''))
@@ -505,7 +505,7 @@ function fakeRepo() {
 function runRefine(dir, args, env = {}) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(process.execPath, [REFINE_PLAN, ...args, '--notify-config', join(dir, 'no-mail.env')], {
-      cwd: dir, env: { ...process.env, OPENCODE_BIN: join(dir, 'fake-opencode'), FAKE_REFINE_PLAN: REFINE_PLAN, CLAUDE_BIN: join(dir, 'no-claude'), ...env },
+      cwd: dir, env: { ...process.env, OPENCODE_BIN: join(dir, 'fake-opencode'), FAKE_REFINE_PLAN: REFINE_PLAN, CLAUDE_BIN: join(dir, 'no-claude'), KIMI_BIN: join(dir, 'no-kimi'), OPENCODE_WORKFLOWS_FIXER: 'claude', ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let output = ''
@@ -1015,6 +1015,63 @@ test('end to end: Claude touching code stops before another review', unix, () =>
   const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1', CLAUDE_BIN: claude, FAKE_CLAUDE: 'stray' })
   assert.equal(code, 3, output)
   assert.match(output, /Claude 改动了范围以外的文件：code\.js/u)
+}))
+
+// A stand-in for `kimi`: one -p round reads the prompt file it is pointed to,
+// does what FAKE_KIMI says to the plan and writes the answer file the prompt
+// names; the handover's summary round just prints a line.
+const FAKE_KIMI = `#!/usr/bin/env node
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs')
+const args = process.argv.slice(2)
+if (args[0] === '--version') { console.log('2.6.2'); process.exit(0) }
+if (args[0] === 'session') { console.log('[]'); process.exit(0) }
+const sessionId = args.includes('--session') ? args[args.indexOf('--session') + 1] : 'session_fake-1'
+const file = /^Read the file (.+) in full/.exec(args[args.indexOf('-p') + 1])?.[1]
+if (!file) { console.log('HANDOVER SUMMARY ' + sessionId); process.exit(0) }
+const prompt = readFileSync(file, 'utf8')
+const plan = /- Plan: \\x60([^\\x60]+)\\x60/.exec(prompt)[1]
+const answerFile = /JSON object to \\x60([^\\x60]+)\\x60/.exec(prompt)[1]
+const mode = process.env.FAKE_KIMI
+if (mode === 'fix') appendFileSync(plan, '\\nKIMI FIXED\\n')
+const next = mode === 'give-up' ? 'give-up' : 'rerun'
+writeFileSync(answerFile, JSON.stringify({
+  next, rootCause: '评审轮次用完', summary: '补了缺少的说明', actionsTaken: ['在 plan.md 补了说明'], userActions: next === 'give-up' ? ['决定要不要保留旧接口'] : [],
+}))
+console.log(JSON.stringify({ role: 'meta', type: 'system.version', version: '2.6.2' }))
+console.log(JSON.stringify({ role: 'assistant', content: '已写好结论' }))
+console.log(JSON.stringify({ role: 'meta', type: 'session.resume_hint', session_id: sessionId, command: 'kimi -r ' + sessionId }))
+`
+
+// The fake kimi, and a Kimi home whose Remote Control "runs" as this process.
+function withFakeKimi(dir) {
+  writeFileSync(join(dir, 'fake-kimi'), FAKE_KIMI)
+  chmodSync(join(dir, 'fake-kimi'), 0o755)
+  const home = join(dir, 'kimi-home')
+  mkdirSync(join(home, 'server'), { recursive: true })
+  writeFileSync(join(home, 'server', 'rc.json'), JSON.stringify({ pid: process.pid, url: 'https://rc.example/devices/fake/' }))
+  return { KIMI_BIN: join(dir, 'fake-kimi'), KIMI_CODE_HOME: home, OPENCODE_WORKFLOWS_FIXER: '' }
+}
+
+test('end to end: Kimi, the default fixer, fixes an unresolved plan and the second review approves it', unix, () => withFakeRepo(async dir => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1', FAKE_KIMI: 'fix', ...withFakeKimi(dir) })
+  assert.equal(code, 0, output)
+  assert.match(output, /兜底 agent：Kimi Code/u)
+  assert.match(output, /交给 Kimi（第 1\/1 轮，新会话）/u)
+  assert.match(output, /✅ plan 评审 M99：示例：第 1 轮评审通过（Kimi 处理后）/u)
+  assert.match(readFileSync(join(dir, 'specs/35-foo/plan.md'), 'utf8'), /FIXED 1[\s\S]*KIMI FIXED/u)
+  assert.match(report(dir), /## 无人值守 Kimi 的处理[\s\S]*Kimi Code 处理了 1 轮[\s\S]*根因：评审轮次用完/u)
+  const logs = readdirSync(join(dir, '.plan-refine-logs'))
+  for (const suffix of ['.log', '.prompt.md', '.decision.json']) {
+    assert.ok(logs.some(name => name.startsWith('kimi-35-foo-') && name.endsWith(suffix)), `the Kimi round leaves its ${suffix}`)
+  }
+}))
+
+test('end to end: Kimi gives up, the mail carries the Remote Control link and the session gets the summary round', unix, () => withFakeRepo(async dir => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '2'], { FAKE_LIMIT: '1', FAKE_KIMI: 'give-up', ...withFakeKimi(dir) })
+  assert.equal(code, 3, output)
+  assert.match(output, /你需要做的：\n {2}1\. 决定要不要保留旧接口/u)
+  assert.match(output, /接管 Kimi 会话（会话 ID session_fake-1）[\s\S]*手机：打开 https:\/\/rc\.example\/devices\/fake\/[\s\S]*kimi -r session_fake-1/u)
+  assert.match(output, /HANDOVER SUMMARY session_fake-1/u)
 }))
 
 test('the results record: each spec\'s result and the hashes of what was reviewed', () => {

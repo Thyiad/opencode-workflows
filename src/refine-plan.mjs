@@ -16,15 +16,17 @@
 //   4. regenerate <milestone>/refine-report.md from the records, so the
 //      rounds, the unresolved issues and the full diff are the runner's own
 //   5. when the run needs the user (it failed, blocking issues are left at the
-//      round limit, or 需人工决定 items wait), start headless Claude Code on it
-//      (claude.mjs). Claude settles what it safely can in the documents in scope
-//      and answers `rerun` (the review runs again, from round 1, so the reviewer
-//      checks Claude's edits too) or `give-up` (it cannot: above all every real
+//      round limit, or 需人工决定 items wait), start the fixer headless on it
+//      (fixer.mjs: Kimi Code by default, or Claude Code). It settles what it
+//      safely can in the documents in scope and answers `rerun` (the review runs
+//      again, from round 1, so the reviewer checks its edits too) or `give-up`
+//      (it cannot: above all every real
 //      decision, which it analyses for the user instead). At most --fix-rounds
 //      rounds (default 1); a later round resumes the same session.
 //   6. send an email (notify-mail.mjs settings, when present); when the user is
-//      still needed, reopen that Claude session in this terminal with Remote
-//      Control, so the user can take over here or from the Claude app.
+//      still needed, hand that session over: Claude reopens it in this terminal
+//      with Remote Control, Kimi makes sure `kimi rc` runs and puts its phone
+//      link into the mail.
 //
 // Nothing is committed: review the diff and refine-report.md, then commit.
 // refine-and-run.mjs commits an approved plan and goes on to implement it.
@@ -76,7 +78,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { canHandover, checkClaude, handover, runClaude, sessionLines } from './claude.mjs'
+import { fixerFor, fixerId } from './fixer.mjs'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import {
@@ -114,20 +116,24 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --stall-minutes <n>           看门狗：多少分钟没有进展算卡住，默认 10
   --stall-cpu-seconds <n>       看门狗：这段时间内 CPU 增长低于多少秒算没有进展，默认 10
   --notify-config <文件>        邮件配置，默认 ~/.opencode-workflows/notify.env（不存在就不发邮件）
-  --fix-rounds <n>              评审需要处理时，最多几轮 Claude（默认 1；0 = 不交给 Claude，只发邮件）
-  --claude-timeout-minutes <n>  一轮 Claude 的时间上限，默认 60
-  --no-handover                 需要你处理时，不在终端里打开 Claude 会话
+  --fixer kimi|claude           兜底 agent：kimi（默认，Kimi Code）或 claude（Claude Code）；
+                                也可用环境变量 OPENCODE_WORKFLOWS_FIXER
+  --fix-rounds <n>              评审需要处理时，最多几轮兜底 agent（默认 1；0 = 不交给它，只发邮件）
+  --claude-timeout-minutes <n>  兜底 agent 一轮的时间上限（Kimi 也用这个），默认 60
+  --no-handover                 需要你处理时，不把会话交给你（不启动 Remote Control / 不在终端里打开会话）
   --accept-decisions            评审通过但有「需人工决定」的问题时也算通过，不停下来
   --no-success-mail             全部通过时不发邮件（refine-and-run 用）
-  --continue-command <命令>     邮件和 Claude 告诉你处理好后运行的命令（默认重跑本命令）
+  --continue-command <命令>     邮件和兜底 agent 告诉你处理好后运行的命令（默认重跑本命令）
   --results-file <文件>         把每个规格的结果写成 JSON（refine-and-run 用）
   --dry-run                     只显示范围、模型和检查结果
   -h, --help                    显示本说明
 
 需要你处理时（运行失败、达到轮次上限仍有阻塞问题、或有「需人工决定」的问题）：
-先交给 Claude Code（claude -p）处理一轮——它只改范围内的文档，修好了就重新评审；
-真正要你决定的事它不替你决定，只整理出选项和推荐。还需要你时发邮件，并在终端里用
-Remote Control 打开那个 Claude 会话，电脑上直接接手，或在手机 Claude App → Code 里接手。
+先交给兜底 agent 处理一轮（默认 Kimi Code 的 kimi -p，--fixer claude 用 claude -p）——它只改
+范围内的文档，修好了就重新评审；真正要你决定的事它不替你决定，只整理出选项和推荐。还需要你时：
+  Kimi：确保 Kimi Remote Control（kimi rc）在后台运行，邮件里附手机链接；让会话整理好待决事项，
+        你在手机浏览器、电脑上的 kimi -r <会话 ID> 或 Kimi Code 桌面版里接手（Remote Control 需要付费会员）
+  Claude：发邮件后在终端里用 Remote Control 打开那个会话，电脑上直接接手，或在手机 Claude App → Code 里接手
 退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题，1 运行失败。
 
 批量（--only/--from/--to）：按编号顺序逐个评审，每个规格一次独立的
@@ -144,7 +150,7 @@ opencode 会话和一个记录目录，全部共用一个 --max-rounds 和一份
 export function parseArgs(argv) {
   const options = { spec: null, maxRounds: 5, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
-    fixRounds: 1, claudeTimeoutMinutes: 60, handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
+    fixer: fixerId(), fixRounds: 1, claudeTimeoutMinutes: 60, handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => {
@@ -161,6 +167,7 @@ export function parseArgs(argv) {
     else if (arg === '--stall-minutes') options.stallMinutes = Number(value())
     else if (arg === '--stall-cpu-seconds') options.stallCpuSeconds = Number(value())
     else if (arg === '--notify-config') options.notifyConfig = resolve(value())
+    else if (arg === '--fixer') options.fixer = fixerId(value())
     else if (arg === '--fix-rounds') options.fixRounds = Number(value())
     else if (arg === '--claude-timeout-minutes') options.claudeTimeoutMinutes = Number(value())
     else if (arg === '--no-handover') options.handover = false
@@ -638,7 +645,8 @@ export const ICONS = { approved: '✅', decisions: '❓', unresolved: '⚠️', 
 
 export function mailFor({ title, spec, result, outcome, problems = [], reportFile = null, runDir = null, logFile, durationMs, rounds = [],
   decisions: decisionItems = [], diffCommand = `git diff -- ${spec}`, tag = '', claudeRounds = [], session = null, handedOver = false,
-  stopReason = null, continueCommand = null, repo = null }) {
+  stopReason = null, continueCommand = null, repo = null, fixer = CLAUDE }) {
+  const who = fixer.name
   const decisions = decisionCount(decisionItems)
   const userActions = claudeRounds.at(-1)?.decision?.userActions ?? []
   const pending = result !== 'approved'
@@ -656,12 +664,12 @@ export function mailFor({ title, spec, result, outcome, problems = [], reportFil
     if (cause) lines.push(`根因：${cause}`)
     lines.push('你需要做的：')
     if (userActions.length) userActions.forEach((item, index) => lines.push(`  ${index + 1}. ${item}`))
-    else lines.push('  看报告和下面 Claude 的记录处理，再按「处理好后继续」的命令接着跑。')
+    else lines.push(`  看报告和下面 ${who} 的记录处理，再按「处理好后继续」的命令接着跑。`)
     lines.push('')
   }
   if (stopReason) lines.push(`说明：${stopReason}`, '')
-  if (claudeRounds.length) lines.push(pending ? 'Claude 已经做了：' : 'Claude 处理了什么：', ...claudeRoundLines(claudeRounds), '')
-  if (session) lines.push(...sessionLines({ session, handedOver, cwd: repo }), '')
+  if (claudeRounds.length) lines.push(pending ? `${who} 已经做了：` : `${who} 处理了什么：`, ...claudeRoundLines(claudeRounds), '')
+  if (session) lines.push(...fixer.sessionLines({ session, handedOver, cwd: repo }), '')
   if (pending && continueCommand) lines.push(`处理好后继续：${continueCommand}`, '')
   lines.push(
     ...(reportFile ? [`改动说明：${reportFile}`, `查看改动：${diffCommand}`] : []),
@@ -670,13 +678,16 @@ export function mailFor({ title, spec, result, outcome, problems = [], reportFil
     '',
     '文档改动没有提交，复核后自行提交。',
   )
-  const fixed = !pending && claudeRounds.length ? '（Claude 处理后）' : ''
+  const fixed = !pending && claudeRounds.length ? `（${who} 处理后）` : ''
   return { subject: `${tag ? `${tag} ` : ''}${ICONS[result]} plan 评审 ${title}：${outcome}${fixed}`, text: lines.join('\n') }
 }
 
-// ---- Claude -----------------------------------------------------------------
+// ---- the fixer ----------------------------------------------------------------
 
-// What Claude may answer after a run that needs the user.
+// The fixer the pure functions below assume unless told otherwise.
+const CLAUDE = fixerFor('claude')
+
+// What the fixer may answer after a run that needs the user.
 export const FIX_DECISIONS = ['rerun', 'give-up']
 const nextLabel = { rerun: 'rerun（重新评审）', 'give-up': 'give-up（交给你）' }
 
@@ -713,7 +724,7 @@ function runSection(context) {
 // The prompt of the first round. Later rounds resume the same session and get
 // followUpPrompt() instead.
 export function fixPrompt(context) {
-  const { title, spec, repo, documents, round, maxRounds, continueCommand, machineNotes = [] } = context
+  const { title, spec, repo, documents, round, maxRounds, continueCommand, machineNotes = [], takeoverWhere = CLAUDE.takeoverWhere } = context
   return [
     `# Unattended plan review follow-up: ${title}`,
     '',
@@ -737,7 +748,7 @@ export function fixPrompt(context) {
     '  - a 需人工决定 item is settled explicitly by a document the plan relies on (a requirement under `docs/requirements/`, `specs/00-conventions.md`, a decision the plan itself records), and you aligned the plan with it, citing the source in `actionsTaken`.',
     '- `give-up`: everything else, above all every real decision: what to build, trade-offs, product behavior, anything the plan records as the user\'s own decision. Never make such a decision yourself and never change a decision the plan records. Give up too when files outside the documents in scope were changed (name them, do not revert them) or when the same failure comes back. In `userActions` write one item per decision: the question, the options with their consequences, and your recommendation with the reason, so the user can answer from the email alone.',
     '',
-    `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, from this computer or the Claude app. Then help them decide, write each decision into the documents in scope where it belongs (so later reviews and the implementer see it), and finally tell them to run \`${continueCommand}\`: it reviews the plan again. Once they have settled every 需人工决定 item, tell them to add \`--accept-decisions\`, or the reviewer may flag the same decisions again and stop the run.`,
+    `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, ${takeoverWhere}. Then help them decide, write each decision into the documents in scope where it belongs (so later reviews and the implementer see it), and finally tell them to run \`${continueCommand}\`: it reviews the plan again. Once they have settled every 需人工决定 item, tell them to add \`--accept-decisions\`, or the reviewer may flag the same decisions again and stop the run.`,
     '',
     '## Rules',
     '',
@@ -781,12 +792,12 @@ export function claudeRoundLines(rounds) {
 }
 
 // Appended to the final refine-report.md: the report covers the last run only,
-// whose baseline already holds Claude's edits.
-export function claudeReportSection(rounds, earlierRuns) {
+// whose baseline already holds the fixer's edits.
+export function claudeReportSection(rounds, earlierRuns, fixer = CLAUDE) {
   return [
-    '## 无人值守 Claude 的处理',
+    `## 无人值守 ${fixer.name} 的处理`,
     '',
-    `评审没有顺利结束，Claude Code 处理了 ${rounds.length} 轮。上面的各轮评审和 diff 只是最后一次运行的；之前的运行记录：${earlierRuns.length ? earlierRuns.map(dir => `\`${dir}\``).join('、') : '无'}（第一次运行的 \`baseline/\` 是评审前的原文）。`,
+    `评审没有顺利结束，${fixer.name} Code 处理了 ${rounds.length} 轮。上面的各轮评审和 diff 只是最后一次运行的；之前的运行记录：${earlierRuns.length ? earlierRuns.map(dir => `\`${dir}\``).join('、') : '无'}（第一次运行的 \`baseline/\` 是评审前的原文）。`,
     '',
     '```text',
     ...claudeRoundLines(rounds).map(line => line.slice(2)),
@@ -795,31 +806,35 @@ export function claudeReportSection(rounds, earlierRuns) {
   ].join('\n')
 }
 
-// One spec: run the review, and while it needs the user let Claude settle what
+// One spec: run the review, and while it needs the user let the fixer settle what
 // it can and run the review again. Side effects go through `deps`, so the tests
 // drive this with fakes:
 //   refineOnce()            one unattended run, the result refineOnce() below returns
 //   context(result)         the prompt facts of that result
-//   runClaude({ prompt, sessionId, resume, name })   one headless round
-//   snapshot(), stray(before, after)   files Claude changed outside the documents in scope
+//   runClaude({ prompt, sessionId, resume, name })   one headless fixer round
+//   snapshot(), stray(before, after)   files the fixer changed outside the documents in scope
 //   claudeProblem, label, uuid(), now(), log(text)
+//   fixerName, takeoverWhere, idAfterFirstRound   optional, Claude's when absent
 export async function refineSpec(options, deps) {
   let result = await deps.refineOnce()
   const claudeRounds = []
   const earlierRuns = []
   let session = null
   let stopReason = null
+  const who = deps.fixerName ?? 'Claude'
   for (let kind = pendingKind(result, options.acceptDecisions); kind; kind = pendingKind(result, options.acceptDecisions)) {
     if (claudeRounds.length >= options.fixRounds) {
-      if (options.fixRounds > 0) stopReason = `Claude 处理 ${claudeRounds.length} 轮后仍然需要你处理。`
+      if (options.fixRounds > 0) stopReason = `${who} 处理 ${claudeRounds.length} 轮后仍然需要你处理。`
       break
     }
-    if (deps.claudeProblem) { stopReason = `没有让 Claude 处理：${deps.claudeProblem}`; break }
+    if (deps.claudeProblem) { stopReason = `没有让 ${who} 处理：${deps.claudeProblem}`; break }
     session ??= { id: deps.uuid(), title: `${deps.label} plan 待处理`, started: false }
-    const context = { ...deps.context(result), kind, round: claudeRounds.length + 1, maxRounds: options.fixRounds }
+    const context = { ...deps.context(result), kind, round: claudeRounds.length + 1, maxRounds: options.fixRounds,
+      ...(deps.takeoverWhere ? { takeoverWhere: deps.takeoverWhere } : {}) }
     const before = deps.snapshot()
     const startedAt = deps.now()
-    deps.log(`\n→ 评审需要处理（${kind}），交给 Claude（第 ${context.round}/${options.fixRounds} 轮，会话 ${session.id}）……\n`)
+    const sessionLabel = deps.idAfterFirstRound && !session.started ? '新会话' : `会话 ${session.id}`
+    deps.log(`\n→ 评审需要处理（${kind}），交给 ${who}（第 ${context.round}/${options.fixRounds} 轮，${sessionLabel}）……\n`)
     const answer = await deps.runClaude({
       prompt: session.started ? followUpPrompt(context) : fixPrompt(context),
       sessionId: session.id, resume: session.started, name: `${deps.label} plan 自动处理`,
@@ -827,12 +842,12 @@ export async function refineSpec(options, deps) {
     session.started ||= Boolean(answer.started)
     if (answer.sessionId) session.id = answer.sessionId
     claudeRounds.push({ number: context.round, kind, durationMs: deps.now() - startedAt, decision: answer.decision ?? null, error: answer.error ?? null, logFile: answer.logFile ?? null })
-    if (answer.error) { stopReason = `Claude 没有给出可用的结论：${answer.error}`; break }
+    if (answer.error) { stopReason = `${who} 没有给出可用的结论：${answer.error}`; break }
     const stray = deps.stray(before, deps.snapshot())
-    if (stray.length) { stopReason = `Claude 改动了范围以外的文件：${stray.join('、')}，没有重新评审。`; break }
+    if (stray.length) { stopReason = `${who} 改动了范围以外的文件：${stray.join('、')}，没有重新评审。`; break }
     if (answer.decision.next === 'give-up') break
     if (result.runDir) earlierRuns.push(result.runDir)
-    deps.log('\n→ Claude 结论：rerun，重新评审……\n')
+    deps.log(`\n→ ${who} 结论：rerun，重新评审……\n`)
     result = await deps.refineOnce()
   }
   const kind = pendingKind(result, options.acceptDecisions)
@@ -954,7 +969,7 @@ async function refineOnce(options, prepared) {
     outcome: finished ? finished.outcome : '运行没有正常完成，没有评审记录',
     problems, reportFile: finished ? `${shown}/${REPORT_FILE}` : null, runDir: runDirs[0] ? inRepo(runDirs[0]) : null,
     logFile: inRepo(logFile), durationMs: Date.now() - started, rounds: finished?.rounds ?? [], decisions: finished?.decisions ?? [],
-    // For Claude, who works in the plan's repository.
+    // For the fixer, which works in the plan's repository.
     paths: { logFile, runDir: runDirs[0] ?? null, reportFile: finished ? join(repo, spec, REPORT_FILE) : null },
     diffCommand: repo === realpathSync.native(root) ? `git diff -- ${spec}` : `git -C ${relative(realpathSync.native(root), repo).split(sep).join('/')} diff -- ${spec}`,
   }
@@ -968,7 +983,7 @@ export const worstResult = results => ['failed', 'unresolved', 'decisions'].find
 // The exit code of a run: 0 approved, 4 decisions pending, 3 unresolved, 1 failed.
 export const EXIT_CODES = { approved: 0, decisions: 4, unresolved: 3, failed: 1 }
 
-export function batchMail(results, tag) {
+export function batchMail(results, tag, fixer = CLAUDE) {
   const icon = ICONS
   const counts = { approved: 0, decisions: 0, unresolved: 0, failed: 0 }
   for (const result of results) counts[result.result] += 1
@@ -991,10 +1006,10 @@ export function batchMail(results, tag) {
         `${icon[result.result]} ${result.shown}：${result.outcome}`,
         ...(result.problems ?? []).map(problem => `    - ${problem}`),
         ...(result.reportFile ? [`    改动说明：${result.reportFile}`] : []),
-        ...(result.claudeRounds?.length ? [`    Claude 处理 ${result.claudeRounds.length} 轮：${result.claudeRounds.at(-1).decision?.rootCause ?? result.claudeRounds.at(-1).error}`] : []),
+        ...(result.claudeRounds?.length ? [`    ${fixer.name} 处理 ${result.claudeRounds.length} 轮：${result.claudeRounds.at(-1).decision?.rootCause ?? result.claudeRounds.at(-1).error}`] : []),
         ...(result.result !== 'approved' && result.claudeRounds?.at(-1)?.decision?.userActions.length
           ? result.claudeRounds.at(-1).decision.userActions.map(item => `    → ${item}`) : []),
-        ...(result.session ? [`    接管：claude --resume ${result.session.id} --remote-control "${result.session.title}"（在 ${result.repo}）`] : []),
+        ...(result.session ? [`    接管：${fixer.resumeCommand(result.session)}（在 ${result.repo}）`] : []),
       ]),
       '',
       '文档改动没有提交，复核后自行提交。',
@@ -1096,9 +1111,11 @@ async function main() {
     process.stderr.write(`${stoppedNote(survivors)}文档的改动保留在工作区；评审前的原文和各轮记录在 ${LOGS}/ 下这次的记录目录里。\n`)
   })
 
-  // Claude settles what it can when a review needs the user; checked once, up front.
-  const claudeProblem = options.fixRounds > 0 ? checkClaude() : null
-  if (claudeProblem) process.stderr.write(`⚠ ${claudeProblem}。评审需要处理时无法交给 Claude。\n`)
+  // The fixer settles what it can when a review needs the user; checked once, up front.
+  const fixer = fixerFor(options.fixer)
+  if (options.fixRounds > 0) process.stdout.write(`兜底 agent：${fixer.product}\n`)
+  const claudeProblem = options.fixRounds > 0 ? fixer.check() : null
+  if (claudeProblem) process.stderr.write(`⚠ ${claudeProblem}。评审需要处理时无法交给 ${fixer.name}。\n`)
 
   const results = []
   for (const entry of entries) {
@@ -1109,9 +1126,9 @@ async function main() {
         durationMs: 0, rounds: [], decisions: [], diffCommand: null, claudeRounds: [], session: null })
       continue
     }
-    const result = await refineSpec(options, specDeps(options, entry.prepared, claudeProblem))
+    const result = await refineSpec(options, specDeps(options, entry.prepared, claudeProblem, fixer))
     if (result.claudeRounds.length && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
-      appendFileSync(result.paths.reportFile, `\n${claudeReportSection(result.claudeRounds, result.earlierRuns)}`)
+      appendFileSync(result.paths.reportFile, `\n${claudeReportSection(result.claudeRounds, result.earlierRuns, fixer)}`)
     }
     // Now, before the next spec's review can change a shared --also document.
     const hashes = documentHashes([...entry.prepared.documents, `${result.spec}/${REPORT_FILE}`], result.repo)
@@ -1120,18 +1137,20 @@ async function main() {
   if (options.resultsFile) writeFileSync(options.resultsFile, `${JSON.stringify(resultsRecord(results), null, 2)}\n`)
 
   // The first session that waits for the user is reopened here, after the mail.
-  const takeover = options.handover && canHandover() ? results.find(result => result.result !== 'approved' && result.session) ?? null : null
+  const takeover = options.handover && fixer.canHandover() ? results.find(result => result.result !== 'approved' && result.session) ?? null : null
+  // Kimi: Remote Control up and its link on the session, for the mail.
+  if (takeover) await fixer.prepareHandover(takeover.session, takeover.repo, join(takeover.repo, LOGS))
   // One reviewed spec gets the plain single-run mail, however it was selected;
   // only a real batch sends the summary.
   const single = results[0]
   const mail = results.length > 1
-    ? batchMail(results, `[${loadConfig(root).name}]`)
+    ? batchMail(results, `[${loadConfig(root).name}]`, fixer)
     : mailFor({ title: single.title, spec: single.shown, result: single.result, outcome: single.outcome,
       problems: single.problems, reportFile: single.reportFile, runDir: single.runDir, logFile: single.logFile,
       durationMs: single.durationMs, rounds: single.rounds, decisions: single.decisions,
       tag: `[${loadConfig(single.repo ?? root).name}]`, diffCommand: single.diffCommand, claudeRounds: single.claudeRounds,
       session: single.result === 'approved' ? null : single.session, handedOver: takeover === single, stopReason: single.stopReason,
-      continueCommand: single.continueCommand, repo: single.repo })
+      continueCommand: single.continueCommand, repo: single.repo, fixer })
   process.stdout.write(`\n${mail.subject}\n\n${mail.text}\n`)
   const overall = worstResult(results)
   if (overall === 'approved' && !options.successMail) process.stdout.write('（全部通过，按 --no-success-mail 不发邮件。）\n')
@@ -1144,9 +1163,10 @@ async function main() {
     }
   }
   if (takeover) {
-    // The session owns the terminal now: Ctrl+C is Claude's.
-    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) { process.removeAllListeners(signal); process.on(signal, () => {}) }
-    await handover(takeover.session, takeover.repo)
+    // Claude's session owns the terminal now: Ctrl+C is Claude's. Kimi's
+    // summary round is headless, and Ctrl+C just stops it.
+    if (fixer.interactiveHandover) for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) { process.removeAllListeners(signal); process.on(signal, () => {}) }
+    await fixer.handover(takeover.session, takeover.repo)
   }
   process.exit(EXIT_CODES[overall])
 }
@@ -1166,7 +1186,7 @@ export function refineCommand(options, shown) {
 }
 
 // The real side effects of refineSpec() for one prepared spec.
-function specDeps(options, prepared, claudeProblem) {
+function specDeps(options, prepared, claudeProblem, fixer) {
   const { repo, spec, shown, documents, title } = prepared
   let machineNotes = []
   try { machineNotes = loadConfig(repo).machineNotes } catch { /* a broken file must not hide the review */ }
@@ -1180,9 +1200,10 @@ function specDeps(options, prepared, claudeProblem) {
       reportFile: result.paths?.reportFile ?? null, runDir: result.paths?.runDir ?? null, logFile: result.paths?.logFile ?? '(none)',
       continueCommand: options.continueCommand ?? rerunCommand, rerunCommand, machineNotes,
     }),
-    runClaude: ({ prompt, sessionId, resume, name }) => runClaude({
+    fixerName: fixer.name, takeoverWhere: fixer.takeoverWhere, idAfterFirstRound: fixer.id === 'kimi',
+    runClaude: ({ prompt, sessionId, resume, name }) => fixer.run({
       prompt, sessionId, resume, name, cwd: repo, nexts: FIX_DECISIONS, onChild: trackRoot, timeoutMs: options.claudeTimeoutMinutes * 60_000,
-      logFile: join(repo, LOGS, `claude-${basename(spec)}-${new Date().toISOString().replace(/[:.]/gu, '-')}.log`),
+      logFile: join(repo, LOGS, `${fixer.id}-${basename(spec)}-${new Date().toISOString().replace(/[:.]/gu, '-')}.log`),
     }),
     snapshot: () => worktreeSnapshot(repo),
     stray: (before, after) => strayChanges(before, after, documents, spec),
