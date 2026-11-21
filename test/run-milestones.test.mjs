@@ -803,7 +803,7 @@ test('runner handoff owns final acceptance without granting success from STATUS 
   assert.match(note, /Final acceptance owner: run-milestones\./u)
   assert.match(note, /executes EVERY plan acceptance command in order and refuses to commit on failure/u)
   assert.match(note, /STATUS alone is review approval, not a successful delivery/u)
-  assert.match(note, /including fallback reviewers/u)
+  assert.match(note, /to the reviewer in every round/u)
   assert.match(note, /changed inputs invalidate affected results/u)
   const resumed = resumeNote({ spec: 'specs/01-example', changes: ' M src/app.js', review: true })
   assert.doesNotMatch(resumed, /all acceptance commands passed/u)

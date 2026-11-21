@@ -2,7 +2,7 @@
 // Refines a draft milestone plan before it is implemented, unattended, by
 // running the opencode `/refine-plan` command (.opencode/commands/refine-plan.md)
 // the way run-milestones.mjs runs implement-plan. opencode does the work: the
-// plan-editor agent (DeepSeek) calls the plan-reviewer subagent (GPT), revises
+// plan-editor agent (DeepSeek) calls the plan-reviewer subagent, revises
 // the plan, and repeats until the reviewer approves or the round limit is
 // reached. This script only orchestrates and guards:
 //
@@ -100,7 +100,6 @@ const NOT_DOCUMENTS = new Set(['STATUS', REPORT_FILE])
 export const EDITABLE = ['specs', 'docs', LOGS]
 const COMMAND = 'refine-plan'
 const REVIEWER = 'plan-reviewer'
-const FALLBACK_REVIEWER = 'plan-reviewer-fallback'
 
 const USAGE = `用法：refine-plan <规格目录> [选项]
       refine-plan --only <编号>[,<编号>|范围] [选项]     （批量，见下）
@@ -494,8 +493,7 @@ export function checkRound(runDir, cwd = root) {
 }
 
 // The rounds, read back from round-<n>-review.md, round-<n>-response.md,
-// round-<n>-documents.json (from --check) and round-<n>-reviewer (written when
-// the fallback reviewer gave that review).
+// round-<n>-documents.json (from --check) and, in older runs, round-<n>-reviewer for model attribution.
 export function readRounds(runDir, cwd = root) {
   const meta = readMeta(runDir)
   const runRel = repoPath(runDir, cwd)
@@ -886,8 +884,22 @@ function fail(message) {
   process.exit(1)
 }
 
-function modelOf(agentFile) {
-  return existsSync(agentFile) ? splitFrontmatter(readFileSync(agentFile, 'utf8')).fields.model ?? null : null
+function agentModels(repo, names) {
+  const opencode = process.env.OPENCODE_BIN || 'opencode'
+  const args = ['debug', 'agents', '--standalone']
+  const windows = process.platform === 'win32'
+  const result = spawnSync(windows ? windowsShellCommand(opencode, args) : opencode, windows ? [] : args, {
+    cwd: repo, encoding: 'utf8', shell: windows, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  })
+  if (result.status !== 0) throw new Error(`无法读取 OpenCode agent 配置：${result.error?.message ?? result.stderr.trim()}`)
+  const agents = JSON.parse(result.stdout)
+  const models = {}
+  for (const name of names) {
+    const model = agents.find(agent => agent.id === name)?.model
+    if (!model?.providerID || !model.id) throw new Error(`找不到 ${name} 的模型。请检查 OpenCode agent 配置和它引用的模型文件。`)
+    models[name] = `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ''}`
+  }
+  return models
 }
 
 // The plan, its repository, documents and models, checked; shared by the full
@@ -912,11 +924,7 @@ function prepare(options) {
   const command = splitFrontmatter(readFileSync(commandFile, 'utf8'))
   const editor = command.fields.agent
   if (!editor) throw new Error(`${commandFile} 的 frontmatter 没有写 agent。`)
-  const models = {}
-  for (const agent of [editor, REVIEWER, FALLBACK_REVIEWER]) {
-    models[agent] = modelOf(join(repo, '.opencode', 'agents', `${agent}.md`))
-    if (!models[agent]) throw new Error(`找不到 ${agent} 的模型：${join(repo, '.opencode', 'agents', `${agent}.md`)} 的 frontmatter 需要写 model。`)
-  }
+  const models = agentModels(repo, [editor, REVIEWER])
   const planText = readFileSync(join(repo, spec, 'plan.md'), 'utf8')
   return {
     repo, spec, shown, placeholder, also, documents: documentsInScope(spec, also), editor, models, commandFile,
@@ -933,7 +941,7 @@ function scopeLines(options, prepared) {
     ...(repo === realpathSync.native(root) ? [] : [`仓库：${repo}（用它自己的 .opencode）`]),
     '范围内的文档：',
     ...documents.map(document => `  ${document}`),
-    `opencode：/${COMMAND}，${editor}（${models[editor]}）调用 ${REVIEWER}（${models[REVIEWER]}；不可用时 ${FALLBACK_REVIEWER}，${models[FALLBACK_REVIEWER]}）`,
+    `opencode：/${COMMAND}，${editor}（${models[editor]}）调用 ${REVIEWER}（${models[REVIEWER]}）`,
     `最多 ${options.maxRounds} 轮评审`,
     `验收命令：${check.text}`,
     '',

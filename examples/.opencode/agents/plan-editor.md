@@ -24,9 +24,8 @@ permissions:
   - { action: glob, resource: "*", effect: allow }
   - { action: grep, resource: "*", effect: allow }
 
-  # /refine-plan: the reviewer (and its fallback), and the start / check / finish steps.
+  # /refine-plan: the reviewer and the start / check / finish steps.
   - { action: subagent, resource: plan-reviewer, effect: allow }
-  - { action: subagent, resource: plan-reviewer-fallback, effect: allow }
   - { action: shell, resource: "refine-plan --start *", effect: allow }
   - { action: shell, resource: "refine-plan --check *", effect: allow }
   - { action: shell, resource: "refine-plan --finish *", effect: allow }

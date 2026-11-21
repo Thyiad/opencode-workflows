@@ -42,11 +42,13 @@ refine-plan --help
 
    | 文件 | 用途 |
    |---|---|
-   | `commands/implement-plan.md`，`agents/implementer.md`、`reviewer.md`、`reviewer-fallback.md` | `/implement-plan` 和 `run-milestones`：DeepSeek 实现，GPT 只读审查，GPT 不可用时换 Claude |
-   | `commands/refine-plan.md`，`agents/plan-editor.md`、`plan-reviewer.md`、`plan-reviewer-fallback.md` | `/refine-plan` 和 `refine-plan`：评审、修改 plan |
+   | `commands/implement-plan.md`，`agents/implementer.md`、`reviewer.md` | `/implement-plan` 和 `run-milestones`：DeepSeek 实现，reviewer 只读审查 |
+   | `commands/refine-plan.md`，`agents/plan-editor.md`、`plan-reviewer.md` | `/refine-plan` 和 `refine-plan`：评审、修改 plan |
    | `workflows.json` | 仓库设置，见下一条 |
 
-   然后按仓库的情况改，主要是三处：agent 的 `permissions`（这个仓库的测试、类型检查、lint 命令怎么写，哪些脚本绝不能跑，例如部署、发布）；agent 正文里的「必读文档」（仓库的约定文件、设计文档）；`model`（换模型只改这一行）。每对 `*-fallback.md` 要和主 agent 保持一致，只有 `description` 和 `model` 不同。OPOC-DSH 和 OPOC 两个仓库是改好的实例。
+   在本机创建 `~/.config/opencode/review-model`，只写一行模型名，例如 `openai/gpt-6.2-sol#xhigh`。模板的 `.opencode/opencode.jsonc` 让 `reviewer` 和 `plan-reviewer` 都引用这个文件。以后改这一行，新开的评审会话就使用新模型。可在项目目录用 `opencode debug agents --standalone` 核对生效值。
+
+   实现和修改计划的模型仍在 `implementer.md` 和 `plan-editor.md` 里设置。按项目调整各 agent 的权限和必读文档。
 2. **仓库设置** `.opencode/workflows.json`（可选，opencode 会忽略它），示例见 [`examples/.opencode/workflows.json`](examples/.opencode/workflows.json)：
 
    | 字段 | 含义 | 默认 |
@@ -95,7 +97,7 @@ run-gated-stages --pipeline oauth --dry-run
 
 ### refine-plan
 
-plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按意见修改，循环到通过或达到轮次上限。涉及用户设计决定的问题不改，标成「需人工决定」。默认只改 `plan.md`，其他文档用 `--also` 指明（只能是 `specs/` 或 `docs/` 下的）。
+plan-editor（DeepSeek）调用只读的 plan-reviewer 评审 plan，按意见修改，循环到通过或达到轮次上限。涉及用户设计决定的问题不改，标成「需人工决定」。默认只改 `plan.md`，其他文档用 `--also` 指明（只能是 `specs/` 或 `docs/` 下的）。
 
 批量：`--only 35,36`（也支持 `35-37,40` 这样的范围）或 `--from 35 --to 37` 会按编号顺序**逐个**评审本仓库 `specs/` 下的规格，每个规格一次独立的 opencode 会话和一个记录目录，共用一个 `--max-rounds` 和一份 `--also`；已实现（有 `STATUS`）的规格跳过。结束时发一封邮件：评审多个规格时是汇总邮件，只评审一个时和普通运行一样（标题直接是那个 plan）。退出码按最坏的结果取（有失败 1，否则有未解决 3，否则有待决定 4，全通过 0）。批量只用于完整运行，不能和 `--start/--check/--finish` 一起用。
 
@@ -125,7 +127,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 
 每份验证证据应标明命令、结果、代码版本或工作区快照（含相关未跟踪文件）和环境。只复用输入未变的结果；修复后重跑受影响检查。未执行的最终检查要标明待执行，不能宣称通过。review 通过后若再修改代码，需复审变更后的版本。
 
-接入已有仓库时，同步 `.opencode/agents/implementer.md`、`reviewer.md`、`reviewer-fallback.md` 和 `commands/implement-plan.md` 的相关正文，并调整 `specs/00-conventions.md` 中的验收责任要求；`AGENTS.md` 会被每个编码助手会话加载，只放通用的验证原则，验收责任和 STATUS 规则指向 `implementer.md`，不要再抄一份。保留该仓库的模型、权限和项目约定。正在运行的会话不会可靠地热更新指令，更新供后续运行使用；不要在自动提交中的工作区混入这些改动，应等待运行结束或使用独立 worktree。
+接入已有仓库时，同步 `.opencode/agents/implementer.md`、`reviewer.md` 和 `commands/implement-plan.md` 的相关正文，并调整 `specs/00-conventions.md` 中的验收责任要求；`AGENTS.md` 会被每个编码助手会话加载，只放通用的验证原则，验收责任和 STATUS 规则指向 `implementer.md`，不要再抄一份。保留该仓库的模型、权限和项目约定。正在运行的会话不会可靠地热更新指令，更新供后续运行使用；不要在自动提交中的工作区混入这些改动，应等待运行结束或使用独立 worktree。
 
 ### run-milestones 与跨仓库占位
 
@@ -143,7 +145,7 @@ plan-editor（DeepSeek）调用只读的 plan-reviewer（GPT）评审 plan，按
 
 `refine-plan`、`run-milestones-auto`（以及调用它们的 `refine-and-run`、`run-gated-stages` 的各阶段）遇到失败、评审阻塞或需要你决定的事时，把整个失败上下文交给你已经在用的 OpenCode 服务上的一个**独立会话**，让它在 `--fix-rounds` 轮、每轮 `--fallback-timeout-minutes`（默认 60 分钟）内分析、修复，并写出经过校验的结论。同一任务的后续轮次继续这一个会话；仍需要你时，它停止自动修改、整理出待决事项，然后通知你。会话在服务上，工作流进程结束后照样能从已配对的手机或电脑打开、继续。
 
-主流程不变：implementer、reviewer、plan-editor 等仍然各自用 agent 文件里的模型，在 `opencode run --standalone` 的私有进程里跑，看门狗、超时和进程树清理照旧有效。只有兜底会话放在共享服务上，它拿到的是原任务的上下文（失败信息、日志路径、git 状态），不是把原来的会话搬过去。
+主流程不变：implementer、reviewer、plan-editor 等各自使用 OpenCode 为该 agent 配置的模型，在 `opencode run --standalone` 的私有进程里跑，看门狗、超时和进程树清理照旧有效。只有兜底会话放在共享服务上，它拿到的是原任务的上下文（失败信息、日志路径、git 状态），不是把原来的会话搬过去。
 
 ### 用哪个服务
 

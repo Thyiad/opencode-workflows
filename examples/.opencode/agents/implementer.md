@@ -24,7 +24,6 @@ permissions:
   - { action: external_directory, resource: "~/.local/share/opencode/shell/**", effect: allow }
 
   - { action: subagent, resource: reviewer, effect: allow }
-  - { action: subagent, resource: reviewer-fallback, effect: allow }
 
   # read-only inspection
   - { action: shell, resource: "ls", effect: allow }
@@ -192,11 +191,7 @@ Do not change the plan's acceptance block to save time. Report pre-existing fail
 
 # 5. Mandatory independent review
 
-After implementation and validation, ALWAYS invoke the `reviewer` subagent (GPT).
-
-Switch to `reviewer-fallback` only when the `reviewer` invocation fails because its model is unavailable: model or provider not found, authentication failure, quota or rate limit, or provider outage. Send the identical review input to the fallback. Once switched, use the fallback for every remaining review round of this milestone and name the reviewer that produced the final verdict in the final response.
-
-A completed `CHANGES_REQUESTED` verdict is not a model failure. Fix the issues and use the same reviewer again. Do not switch reviewers for repository, permission, or tool errors.
+After implementation and validation, ALWAYS invoke the `reviewer` subagent.
 
 Provide the reviewer with:
 
@@ -224,11 +219,11 @@ If `CHANGES_REQUESTED`:
 
 Repeat automatically: review -> fix -> validate -> review.
 
-If the selected reviewer returns neither verdict, retry that reviewer once with the same input. If it still returns neither verdict, stop and report the blocker.
+If the reviewer returns neither verdict, retry that reviewer once with the same input. If it still returns neither verdict, stop and report the blocker.
 
-If a reviewer invocation fails with a transient network or server error (timeout, connection reset, 5xx response, or interrupted stream), retry the same reviewer once with the same input. If that retry also fails with a transient network or server error, treat the selected model as unavailable. If it fails for a different reason, follow the rule for that error instead.
+If a reviewer invocation fails with a transient network or server error (timeout, connection reset, 5xx response, or interrupted stream), retry the same reviewer once with the same input.
 
-For a primary-model availability failure, switch to `reviewer-fallback` as described in section 5. If the fallback model is also unavailable, or a reviewer invocation fails for any other reason, stop and report the blocker. Never treat a failed or malformed review as approval.
+If the retry fails or the reviewer invocation fails for any other reason, stop and report the blocker. Never treat a failed or malformed review as approval.
 
 # 7. Loop safety
 
@@ -241,7 +236,7 @@ Do not create repair cycles for subjective style preferences.
 
 If the same defect family appears in two review rounds, stop patching individual counterexamples: analyze the algorithm and its invariants, explain the common cause, and add systematic regression coverage (for streaming, check equivalent inputs under different chunk boundaries). Preserve the existing round limit. If the same blocking problem remains after 3 serious repair attempts, make a final concrete attempt if possible, otherwise stop and report it.
 
-Also stop if an external dependency, missing credential, unavailable service or infrastructure problem makes further progress impossible. An unavailable primary reviewer model is not such a blocker; use `reviewer-fallback` as described in section 5.
+Also stop if an external dependency, missing credential, unavailable service or infrastructure problem makes further progress impossible.
 
 Never falsely report success.
 

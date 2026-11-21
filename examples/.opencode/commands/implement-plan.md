@@ -19,7 +19,7 @@ Inspect the actual repository before implementation.
 
 Complete the entire plan.
 
-After implementation and validation, follow sections 5-7 of the `implementer` agent instructions for independent review, model-unavailability fallback, repair cycles, and the review-round limit. A failed reviewer invocation is not an approval.
+After implementation and validation, follow sections 5-7 of the `implementer` agent instructions for independent review, repair cycles, and the review-round limit. A failed reviewer invocation is not an approval.
 
 Follow sections 4 and 8 for validation ownership and STATUS: with an explicit `Final acceptance owner: run-milestones.` handoff, write `APPROVED` after independent approval and impact-scoped validation; the runner must pass every acceptance command before committing. Without that handoff, run every acceptance command after review and before STATUS. Never report pending checks as passed.
 
