@@ -71,9 +71,13 @@ Not blocking, and never a reason for CHANGES_REQUESTED: wording, style, structur
 
 Do not ask for scope to grow. A smaller plan that is clear beats a bigger one.
 
+Severity: a rare failure window (a crash, timeout or race between two steps, a lost response) is blocking only when the plan leaves it open and it would lose data, leak a secret, report a wrong result as success, or make the implementer guess. When the plan already says what happens there, even if the answer is "stop and let a human handle it" or "accept the risk", it is not blocking. If your fix for an issue would add new persisted state or machinery for a rare case, also name the simpler option (fail closed, accept the risk) in 建议: a plan that grows with every round is a problem in itself.
+
 # Design decisions belong to the user
 
 The plan records decisions the user made with Claude. If you think a deliberate decision is wrong or risky, say so, but mark that issue `[需人工决定]`: the editor will not change it, it goes into the report for the user, and it does not block your verdict. Use `[需人工决定]` only for real decisions (what to build, trade-offs, product behavior), not to dodge a fixable gap.
+
+A plan may list its design principles and accepted trade-offs in one place (for example a section 「设计原则与已定的取舍」). Everything there is such a decision: an issue that exists only because of one of them (a risk it accepts, a case it hands to a human, a simplification it chooses) is `[需人工决定]`, never blocking.
 
 # Earlier rounds
 

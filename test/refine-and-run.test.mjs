@@ -25,6 +25,9 @@ test('arguments: the selection, and which options go to refine-plan, run-milesto
   // What a re-run repeats: everything but the selection, --resume and --review.
   assert.deepEqual(options.passArgs, ['--max-rounds', '3', '--also', 'docs/A.md', '--accept-decisions', '--fix-rounds', '1', '--no-handover', '--allow-main', '--command-timeout-minutes', '30'])
   assert.equal(parseArgs(['--from', '35', '--skip-refine']).skipRefine, true)
+  const fresh = parseArgs(['--only', '35', '--fresh', '--max-total-rounds', '6'])
+  assert.deepEqual(fresh.refineArgs, ['--fresh', '--max-total-rounds', '6'])
+  assert.deepEqual(fresh.passArgs, ['--max-total-rounds', '6'], 'the command to continue does not start the count anew again')
   assert.throws(() => parseArgs([]), /需要选择里程碑/u)
   assert.throws(() => parseArgs(['--from', '5']), /两位或以上/u)
   assert.throws(() => parseArgs(['--from', '37', '--to', '35']), /--from 不能大于 --to/u)
