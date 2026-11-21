@@ -2,7 +2,7 @@
 // Refines a draft milestone plan before it is implemented, unattended, by
 // running the opencode `/refine-plan` command (.opencode/commands/refine-plan.md)
 // the way run-milestones.mjs runs implement-plan. opencode does the work: the
-// plan-editor agent (DeepSeek) calls the plan-reviewer subagent, revises
+// plan-editor agent calls the plan-reviewer subagent, revises
 // the plan, and repeats until the reviewer approves or the round limit is
 // reached. This script only orchestrates and guards:
 //
@@ -23,6 +23,13 @@
 //      (it cannot: above all every real
 //      decision, which it analyses for the user instead). At most --fix-rounds
 //      rounds (default 1); a later round resumes the same session.
+//      A review that does not converge goes to the user instead, without the
+//      fixer and without another run: the plan's runs since its last approval
+//      (and since the last --fresh) reached --max-total-rounds, the first round
+//      of the latest run found no fewer blocking issues than the first round of
+//      the run before, or the plan grew by more than half. Patching such a plan
+//      again only adds machinery; the user redesigns or splits it and reviews
+//      it again with --fresh.
 //   6. send an email (notify-mail.mjs settings, when present); when the user is
 //      still needed, hand that session over: Claude reopens it in this terminal
 //      with Remote Control, Kimi makes sure `kimi rc` runs and puts its phone
@@ -97,6 +104,10 @@ const NOT_DOCUMENTS = new Set(['STATUS', REPORT_FILE])
 export const EDITABLE = ['specs', 'docs', LOGS]
 const COMMAND = 'refine-plan'
 const REVIEWER = 'plan-reviewer'
+// Convergence: review rounds of one plan since its last approval (or --fresh)
+// before the user takes over, and how much the plan may grow meanwhile.
+export const DEFAULT_MAX_TOTAL_ROUNDS = 10
+export const GROWTH_LIMIT = 0.5
 
 const USAGE = `用法：refine-plan <规格目录> [选项]
       refine-plan --only <编号>[,<编号>|范围] [选项]     （批量，见下）
@@ -110,6 +121,8 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --only <编号>[,<编号>|范围]   批量：只评审这些编号的规格，例如 35、35,36、35-37、35-37,40
   --from <编号> / --to <编号>   批量：评审本仓库 specs/ 里编号在这一段的规格（含两端）
   --max-rounds <n>              最多评审几轮（含最后一轮），默认 5
+  --max-total-rounds <n>        同一份 plan 自上次通过（或上次 --fresh）以来累计最多评审几轮，默认 ${DEFAULT_MAX_TOTAL_ROUNDS}；0 = 不限
+  --fresh                       plan 已经重新设计或拆分：之前的评审记录不再计入「是否收敛」的判断
   --also <文件>[,<文件>]        另外允许修改的文档（相对 plan 所在仓库），可重复；默认只改 plan.md
   --agent-timeout-hours <n>     opencode 运行的超时，默认 6
   --stall-minutes <n>           看门狗：多少分钟没有进展算卡住，默认 10
@@ -133,6 +146,9 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   Kimi：确保 Kimi Remote Control（kimi rc）在后台运行，邮件里附手机链接；让会话整理好待决事项，
         你在手机浏览器、电脑上的 kimi -r <会话 ID> 或 Kimi Code 桌面版里接手（Remote Control 需要付费会员）
   Claude：发邮件后在终端里用 Remote Control 打开那个会话，电脑上直接接手，或在手机 Claude App → Code 里接手
+评审不收敛时（自上次通过以来累计评审达到 --max-total-rounds 轮、最近一次运行第 1 轮的阻塞问题不比上一次少、
+或 plan 比评审前增长一半以上），不再交给兜底 agent、也不再评审，直接交给你：重新设计或拆分反复出问题的部分，
+再加 --fresh 重新评审。
 退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题，1 运行失败。
 
 批量（--only/--from/--to）：按编号顺序逐个评审，每个规格一次独立的
@@ -147,7 +163,7 @@ opencode 会话和一个记录目录，全部共用一个 --max-rounds 和一份
   --finish <记录目录>           根据记录目录里的各轮记录生成 refine-report.md`
 
 export function parseArgs(argv) {
-  const options = { spec: null, maxRounds: 5, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
+  const options = { spec: null, maxRounds: 5, maxTotalRounds: DEFAULT_MAX_TOTAL_ROUNDS, fresh: false, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
     fixer: fixerId(), fixRounds: 1, claudeTimeoutMinutes: 60, handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
@@ -158,6 +174,8 @@ export function parseArgs(argv) {
       return next
     }
     if (arg === '--max-rounds') options.maxRounds = Number(value())
+    else if (arg === '--max-total-rounds') options.maxTotalRounds = Number(value())
+    else if (arg === '--fresh') options.fresh = true
     else if (arg === '--also') options.also.push(...value().split(',').map(item => item.trim()).filter(Boolean))
     else if (arg === '--only') options.only = value()
     else if (arg === '--from') options.from = value()
@@ -204,6 +222,7 @@ export function parseArgs(argv) {
   if (options.only !== null) parseNumberSpec(options.only)
   if (options.from !== null && options.to !== null && Number(options.from) > Number(options.to)) throw new Error('--from 不能大于 --to')
   if (!Number.isInteger(options.fixRounds) || options.fixRounds < 0) throw new Error('--fix-rounds 需要非负整数')
+  if (!Number.isInteger(options.maxTotalRounds) || options.maxTotalRounds < 0) throw new Error('--max-total-rounds 需要非负整数')
   for (const key of ['agentTimeoutHours', 'stallMinutes', 'stallCpuSeconds', 'claudeTimeoutMinutes']) {
     if (!Number.isFinite(options[key]) || options[key] <= 0) throw new Error(`--${key} 需要正数`)
   }
@@ -515,6 +534,83 @@ export function outcomeOf(rounds, maxRounds) {
   return last.round >= maxRounds ? `达到 ${maxRounds} 轮上限，${left}` : `停在第 ${last.round} 轮，${left}`
 }
 
+// ---- convergence ---------------------------------------------------------------
+
+const resetFile = (spec, cwd) => join(cwd, LOGS, `${basename(spec)}.history-reset`)
+
+// `--fresh`: the plan was redesigned, so earlier runs no longer say anything
+// about whether its review converges.
+export function markFresh(spec, cwd = root, now = new Date()) {
+  mkdirSync(join(cwd, LOGS), { recursive: true })
+  writeFileSync(resetFile(spec, cwd), `${now.toISOString()}\n`)
+}
+
+// The runs of a spec that count for convergence, oldest first: those after the
+// last --fresh and after the last run whose review approved the plan.
+//   { dir, startedAt, rounds, firstRoundIssues (null without a review), approved, planBytes (of the baseline) }
+export function reviewHistory(spec, cwd = root) {
+  let since = new Date(0)
+  const file = resetFile(spec, cwd)
+  if (existsSync(file)) {
+    const at = new Date(readFileSync(file, 'utf8').trim())
+    if (!Number.isNaN(at.getTime())) since = at
+  }
+  let dirs
+  try { dirs = runDirsSince(spec, since, cwd).reverse() } catch { return [] }
+  const runs = dirs.map(dir => {
+    let rounds = []
+    try { rounds = readRounds(dir, cwd) } catch { /* an unreadable run counts as one without reviews */ }
+    const baseline = join(dir, 'baseline', spec, 'plan.md')
+    return {
+      dir: repoPath(dir, cwd), startedAt: readMeta(dir).startedAt, rounds: rounds.length,
+      firstRoundIssues: rounds[0] ? (rounds[0].verdict === 'APPROVED' ? 0 : rounds[0].issues.length) : null,
+      approved: rounds.at(-1)?.verdict === 'APPROVED',
+      planBytes: existsSync(baseline) ? statSync(baseline).size : null,
+    }
+  })
+  return runs.slice(runs.findLastIndex(run => run.approved) + 1)
+}
+
+const kilobytes = bytes => `${Math.round(bytes / 1024)} KB`
+
+// Why the review of this plan does not converge, or null. `planBytes` is the
+// plan's current size.
+export function convergenceProblem(history, { maxTotalRounds = DEFAULT_MAX_TOTAL_ROUNDS, planBytes = null } = {}) {
+  if (history.length === 0) return null
+  const total = history.reduce((sum, run) => sum + run.rounds, 0)
+  if (maxTotalRounds > 0 && total >= maxTotalRounds) {
+    return `这份 plan 自上次通过以来已经评审了 ${total} 轮（${history.length} 次运行）仍未通过，达到累计上限 ${maxTotalRounds} 轮`
+  }
+  const firsts = history.filter(run => run.firstRoundIssues !== null)
+  if (firsts.length >= 2) {
+    const [previous, last] = firsts.slice(-2)
+    if (last.firstRoundIssues > 0 && last.firstRoundIssues >= previous.firstRoundIssues) {
+      return `连续两次运行的第 1 轮评审，阻塞问题没有减少（${previous.firstRoundIssues} → ${last.firstRoundIssues}）`
+    }
+  }
+  const start = history.find(run => run.planBytes)?.planBytes
+  if (start && planBytes && planBytes > start * (1 + GROWTH_LIMIT)) {
+    return `plan 在这几次评审里从 ${kilobytes(start)} 增长到 ${kilobytes(planBytes)}（+${Math.round((planBytes / start - 1) * 100)}%）`
+  }
+  return null
+}
+
+export const convergenceStop = problem =>
+  `评审不收敛：${problem}。没有交给兜底 agent，也不再评审：继续打补丁只会让 plan 更复杂。请重新设计或简化反复出问题的部分（或者拆分这份 plan），改完后加 --fresh 重新评审。`
+
+// The history as the fixer reads it.
+export function historyLines(history = []) {
+  if (history.length === 0) return []
+  return [
+    '## Earlier runs of this plan',
+    '',
+    'Since its last approval (oldest first); compare their reviews with this run\'s:',
+    '',
+    ...history.map(run => `- \`${run.dir}\`: ${run.rounds} round(s), first round ${run.firstRoundIssues ?? '—'} blocking issue(s), plan ${run.planBytes ? kilobytes(run.planBytes) : '?'} at the start`),
+    '',
+  ]
+}
+
 // Every 需人工决定 item of the run: the reviewers' sections and the editor's
 // escalations, whatever the verdict and whether or not a document changed.
 export function collectDecisions(rounds) {
@@ -734,6 +830,7 @@ export function fixPrompt(context) {
     `- Documents in scope, the only files anyone may change: ${documents.map(document => `\`${document}\``).join(', ')}`,
     ...runSection(context),
     '',
+    ...historyLines(context.history),
     '## How the review works',
     '',
     '`refine-plan` runs the opencode command `/refine-plan` (`.opencode/commands/refine-plan.md`): the plan-editor agent has the read-only plan-reviewer review the plan, revises it and repeats until the reviewer approves or the round limit is reached. The reviewer marks real user decisions `[需人工决定]`: the editor does not change them, and they do not block an approval. `.opencode/agents/plan-reviewer.md` holds the review standard; read it and `specs/00-conventions.md` first.',
@@ -745,6 +842,7 @@ export function fixPrompt(context) {
     '  - the run failed for a transient or environmental reason (opencode crashed or timed out, a model was unavailable, the watchdog stopped a stall), or the editor broke a rule of the records (a missing `--check`, a review without a verdict, an edit after the last review), and nothing outside the documents in scope was changed;',
     '  - a 需人工决定 item is settled explicitly by a document the plan relies on (a requirement under `docs/requirements/`, `specs/00-conventions.md`, a decision the plan itself records), and you aligned the plan with it, citing the source in `actionsTaken`.',
     '- `give-up`: everything else, above all every real decision: what to build, trade-offs, product behavior, anything the plan records as the user\'s own decision. Never make such a decision yourself and never change a decision the plan records. Give up too when files outside the documents in scope were changed (name them, do not revert them) or when the same failure comes back. In `userActions` write one item per decision: the question, the options with their consequences, and your recommendation with the reason, so the user can answer from the email alone.',
+    '- Give up, do not rerun, when the review does not converge: the blocking issues left in this run are about the same part of the plan (the same section, mechanism or failure window) as blocking issues of an earlier run listed under "Earlier runs of this plan", or fixing them would add new persisted state or machinery for a rare failure window. Another round of patches makes the plan longer and gives the reviewer new corners to find. In `userActions` recommend redesigning or simplifying that part (for example: stop and let a human handle the rare case, accept the risk, change the component that causes it) or splitting the plan, and tell the user to review it again with `--fresh` afterwards.',
     '',
     `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, ${takeoverWhere}. Then help them decide, write each decision into the documents in scope where it belongs (so later reviews and the implementer see it), and finally tell them to run \`${continueCommand}\`: it reviews the plan again. Once they have settled every 需人工决定 item, tell them to add \`--accept-decisions\`, or the reviewer may flag the same decisions again and stop the run.`,
     '',
@@ -770,6 +868,7 @@ export function followUpPrompt(context) {
     '',
     ...runSection(context),
     '',
+    ...historyLines(context.history),
     'Same job, rules, machine facts and answer format as before. If this is the same problem and you cannot settle it for good, choose `give-up` and tell the user exactly what to do.',
     '',
   ].join('\n')
@@ -811,21 +910,36 @@ export function claudeReportSection(rounds, earlierRuns, fixer = CLAUDE) {
 //   context(result)         the prompt facts of that result
 //   runClaude({ prompt, sessionId, resume, name })   one headless fixer round
 //   snapshot(), stray(before, after)   files the fixer changed outside the documents in scope
+//   convergence()           why the review of this plan does not converge, or null (optional)
+//   notReviewed(outcome)    the result of a run that did not happen (needed with convergence)
 //   claudeProblem, label, uuid(), now(), log(text)
 //   fixerName, takeoverWhere, idAfterFirstRound   optional, Claude's when absent
 export async function refineSpec(options, deps) {
+  const stalledBefore = deps.convergence?.() ?? null
+  if (stalledBefore) {
+    deps.log(`\n■ ${convergenceStop(stalledBefore)}\n`)
+    return {
+      ...deps.notReviewed(`评审不收敛，没有再评审：${stalledBefore}`), result: 'unresolved',
+      claudeRounds: [], earlierRuns: [], stopReason: convergenceStop(stalledBefore), convergence: stalledBefore, session: null,
+    }
+  }
   let result = await deps.refineOnce()
   const claudeRounds = []
   const earlierRuns = []
   let session = null
   let stopReason = null
   const who = deps.fixerName ?? 'Claude'
+  let convergence = null
   for (let kind = pendingKind(result, options.acceptDecisions); kind; kind = pendingKind(result, options.acceptDecisions)) {
+    // Decisions wait for the user anyway; a failing or unresolved review that
+    // does not converge must not be patched and run again.
+    convergence = kind === 'decisions' ? null : deps.convergence?.() ?? null
     if (claudeRounds.length >= options.fixRounds) {
       if (options.fixRounds > 0) stopReason = `${who} 处理 ${claudeRounds.length} 轮后仍然需要你处理。`
       break
     }
     if (deps.claudeProblem) { stopReason = `没有让 ${who} 处理：${deps.claudeProblem}`; break }
+    if (convergence) break
     session ??= { id: deps.uuid(), title: `${deps.label} plan 待处理`, started: false }
     const context = { ...deps.context(result), kind, round: claudeRounds.length + 1, maxRounds: options.fixRounds,
       ...(deps.takeoverWhere ? { takeoverWhere: deps.takeoverWhere } : {}) }
@@ -849,10 +963,12 @@ export async function refineSpec(options, deps) {
     result = await deps.refineOnce()
   }
   const kind = pendingKind(result, options.acceptDecisions)
+  if (!kind) convergence = null
+  if (convergence) stopReason = [stopReason, convergenceStop(convergence)].filter(Boolean).join(' ')
   return {
     ...result, result: kind ?? 'approved',
     outcome: kind === 'decisions' ? `${result.outcome}，${decisionCount(result.decisions)} 个问题需要你决定` : result.outcome,
-    claudeRounds, earlierRuns, stopReason, session: session?.started ? session : null,
+    claudeRounds, earlierRuns, stopReason, convergence, session: session?.started ? session : null,
   }
 }
 
@@ -1085,6 +1201,14 @@ async function main() {
   }
   if (entries.every(entry => entry.error)) fail([...new Set(entries.map(entry => entry.error))].join('\n'))
 
+  // --fresh starts the convergence count anew for every selected plan (not for --start).
+  if (options.fresh && !options.start) {
+    for (const entry of entries.filter(item => item.prepared)) {
+      markFresh(entry.prepared.spec, entry.prepared.repo)
+      process.stdout.write(`--fresh：${entry.prepared.shown} 之前的评审记录不再计入是否收敛的判断。\n`)
+    }
+  }
+
   if (options.start) {
     const { repo, spec, documents, title, models, check } = entries[0].prepared
     const runDir = startRun({ spec, documents, title, models, maxRounds: options.maxRounds, cwd: repo })
@@ -1138,6 +1262,9 @@ async function main() {
     if (result.claudeRounds.length && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
       appendFileSync(result.paths.reportFile, `\n${claudeReportSection(result.claudeRounds, result.earlierRuns, fixer)}`)
     }
+    if (result.convergence && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
+      appendFileSync(result.paths.reportFile, `\n## 评审不收敛\n\n${result.stopReason}\n`)
+    }
     // Now, before the next spec's review can change a shared --also document.
     const hashes = documentHashes([...entry.prepared.documents, `${result.spec}/${REPORT_FILE}`], result.repo)
     results.push({ ...result, label: entry.target.label, hashes, continueCommand: options.continueCommand ?? refineCommand(options, result.shown) })
@@ -1189,8 +1316,11 @@ export function resultsRecord(results) {
 }
 
 // The command that reviews one spec again, as the user typed its options.
+// --fresh is left out on purpose: repeating it would hide the convergence check.
 export function refineCommand(options, shown) {
-  return ['refine-plan', shown, ...(options.maxRounds !== 5 ? ['--max-rounds', String(options.maxRounds)] : []), ...options.also.flatMap(path => ['--also', path])].join(' ')
+  return ['refine-plan', shown, ...(options.maxRounds !== 5 ? ['--max-rounds', String(options.maxRounds)] : []),
+    ...(options.maxTotalRounds !== DEFAULT_MAX_TOTAL_ROUNDS ? ['--max-total-rounds', String(options.maxTotalRounds)] : []),
+    ...options.also.flatMap(path => ['--also', path])].join(' ')
 }
 
 // The real side effects of refineSpec() for one prepared spec.
@@ -1203,10 +1333,21 @@ function specDeps(options, prepared, claudeProblem, fixer) {
   return {
     claudeProblem, label: number ? `M${Number(number)}` : basename(spec),
     refineOnce: () => refineOnce(options, prepared),
+    convergence: () => {
+      const plan = join(repo, spec, 'plan.md')
+      return convergenceProblem(reviewHistory(spec, repo), {
+        maxTotalRounds: options.maxTotalRounds, planBytes: existsSync(plan) ? statSync(plan).size : null,
+      })
+    },
+    notReviewed: outcome => ({
+      repo, spec, shown, title, outcome, problems: [], reportFile: null, runDir: null, logFile: null, durationMs: 0, rounds: [], decisions: [],
+      paths: { logFile: null, runDir: null, reportFile: null },
+      diffCommand: repo === realpathSync.native(root) ? `git diff -- ${spec}` : `git -C ${relative(realpathSync.native(root), repo).split(sep).join('/')} diff -- ${spec}`,
+    }),
     context: result => ({
       title, spec, repo, documents, outcome: result.outcome, problems: result.problems,
       reportFile: result.paths?.reportFile ?? null, runDir: result.paths?.runDir ?? null, logFile: result.paths?.logFile ?? '(none)',
-      continueCommand: options.continueCommand ?? rerunCommand, rerunCommand, machineNotes,
+      continueCommand: options.continueCommand ?? rerunCommand, rerunCommand, machineNotes, history: reviewHistory(spec, repo),
     }),
     fixerName: fixer.name, takeoverWhere: fixer.takeoverWhere, idAfterFirstRound: fixer.id === 'kimi',
     runClaude: ({ prompt, sessionId, resume, name }) => fixer.run({
