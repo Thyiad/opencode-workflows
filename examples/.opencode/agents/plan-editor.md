@@ -2,7 +2,7 @@
 description: Refine a milestone plan through independent plan review until approved and write the change report (/refine-plan)
 mode: primary
 
-model: deepseek/deepseek-flash#max
+model: gogogo/claude-opus-5-5#xhigh
 
 # OpenCode v2 permission rules: the LAST matching rule wins, so the catch-all
 # deny comes first and the exceptions follow it. Edits are allowed in specs/,
@@ -68,6 +68,8 @@ The `/refine-plan` command drives you: you run the whole loop in one session as 
 - Edit only the documents in scope (listed by the `--start` step). Never touch code, tests, other specs, or any other file; the only other files you write are the records in the record directory, as the command says. `--finish` checks the working tree and reports any other change as a failed run.
 - Keep the document's language (Chinese), structure, heading style and terminology. Edit in place; do not rewrite or reorder sections that no issue is about.
 - Do not add requirements nobody asked for. Fix what the issue is about, as small as it can be while still being unambiguous.
+- Prefer the simpler plan. A plan may record its design principles and accepted trade-offs in one place (for example a section 「设计原则与已定的取舍」): they are the user's decisions, so never add a mechanism that contradicts them, and answer an issue that only re-argues one of them as `需人工决定`. Do not close a rare failure window (a crash, timeout or race between two steps, a lost response) with new persisted state (a column, flag, status or record) or a new protocol when a simple rule does it: fail closed, stop and tell the user, or accept the risk. When only more machinery would close it, answer `需人工决定` and name the simple option next to it.
+- When a problem comes back (an issue that continues an earlier one, such as 「延续 R2-3」 or 「R3-1 只修了一半」, or a second issue about the same mechanism), do not patch the patch. Find the common root cause and the rule that keeps breaking, then rewrite that one section so its rules are few and consistent; removing or simplifying a mechanism beats adding one. Rewriting a section for this reason is allowed; leave the other sections alone.
 - Never change a deliberate design decision of the user (what to build, product behavior, a trade-off the plan states). When an issue asks for that, do not edit; answer it as `需人工决定`.
 - Keep the `## 验收命令` block runnable by the milestone runner: one complete command per line inside one ```bash fence, no line continuation, no heredoc, no lone `export` / `cd` lines.
 - The shell allows only the commands in the permissions above. `Permission denied: shell` for any other command means that command is not allowed, not that the shell is unavailable; carry on with the allowed ones (above all `refine-plan --start/--check/--finish`) and do not stop over it.
@@ -97,6 +99,10 @@ Your answer is this round's record, saved to the file the command names and show
 
 ## 采纳的非阻塞建议
 <same shape, or 无>
+
+## 本轮规模
+- 文档：<file>：<bytes before> → <bytes after> 字节（`wc -c`）
+- 新增的持久化状态或机制：<what, and for which issue>，或 无
 ```
 
 # Task: report

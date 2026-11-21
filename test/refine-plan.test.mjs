@@ -11,6 +11,7 @@ import {
   displaySpec, documentsInScope, fenced, finishRun, fixPrompt, followUpPrompt, locate, mailFor,
   outcomeOf, outsideScope, parseArgs, parseVerdict, pendingKind, readRounds, refinableSpecs, refineCommand, refineSpec, renderReport, repoPath, resultsRecord, runDirsSince,
   fallbackReportSection, refineEntries, reviewedRecord, section, startRun, worstResult, worktreeSnapshot,
+  DEFAULT_MAX_TOTAL_ROUNDS, convergenceProblem, convergenceStop, historyLines, markFresh, reviewHistory,
 } from '../src/refine-plan.mjs'
 import { startFakeOpenCode, writeAnswer } from './fake-opencode-server.mjs'
 import { repoRootOf } from '../src/config.mjs'
@@ -1222,3 +1223,116 @@ test('end to end: without a reachable OpenCode service the run says so and mails
   assert.equal(refused.code, 3, refused.output)
   assert.match(refused.output, /没有交给 OpenCode 兜底会话：连不上 OpenCode 服务 http:\/\/127\.0\.0\.1:1/u)
 }))
+
+// ---- convergence ---------------------------------------------------------------
+
+test('arguments: --fresh and --max-total-rounds; the command to continue never repeats --fresh', () => {
+  assert.equal(parseArgs(['specs/35-foo']).maxTotalRounds, DEFAULT_MAX_TOTAL_ROUNDS)
+  assert.equal(parseArgs(['specs/35-foo']).fresh, false)
+  const options = parseArgs(['specs/35-foo', '--fresh', '--max-total-rounds', '6'])
+  assert.equal(options.fresh, true)
+  assert.equal(options.maxTotalRounds, 6)
+  assert.equal(parseArgs(['specs/35-foo', '--max-total-rounds', '0']).maxTotalRounds, 0)
+  assert.throws(() => parseArgs(['specs/35-foo', '--max-total-rounds', '1.5']), /非负整数/u)
+  assert.equal(refineCommand(options, 'specs/35-foo'), 'refine-plan specs/35-foo --max-total-rounds 6')
+  assert.equal(refineCommand(parseArgs(['specs/35-foo', '--fresh']), 'specs/35-foo'), 'refine-plan specs/35-foo')
+})
+
+// A record directory as --start and the rounds leave it: `reviews` are the
+// review texts, round by round.
+function writeRun(dir, { spec = 'specs/35-foo', startedAt, reviews, planBytes = 1000 }) {
+  const runDir = join(dir, '.plan-refine-logs', `${basename(spec)}-${startedAt.replace(/[:.]/gu, '-')}`)
+  mkdirSync(join(runDir, 'baseline', spec), { recursive: true })
+  writeFileSync(join(runDir, 'baseline', spec, 'plan.md'), 'x'.repeat(planBytes))
+  writeFileSync(join(runDir, 'meta.json'), JSON.stringify({ spec, documents: [`${spec}/plan.md`], title: 'M35', models: {}, maxRounds: 5, startedAt }))
+  reviews.forEach((text, index) => writeFileSync(join(runDir, `round-${index + 1}-review.md`), text))
+  return runDir
+}
+const blocked = (round, count) => ['CHANGES_REQUESTED', '', '## 阻塞问题', '', ...Array.from({ length: count }, (_, index) => `### R${round}-${index + 1}\n- 问题：x`)].join('\n')
+
+test('review history: the runs since the last approval and the last --fresh, oldest first', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'refine-history-'))
+  try {
+    assert.deepEqual(reviewHistory('specs/35-foo', dir), [])
+    writeRun(dir, { startedAt: '2026-11-01T00:00:00.000Z', reviews: [blocked(1, 9), 'APPROVED\n'] })
+    writeRun(dir, { startedAt: '2026-11-02T00:00:00.000Z', reviews: [blocked(1, 7), blocked(2, 3)], planBytes: 2000 })
+    writeRun(dir, { startedAt: '2026-11-03T00:00:00.000Z', reviews: [blocked(1, 8)], planBytes: 2500 })
+    writeRun(dir, { spec: 'specs/36-bar', startedAt: '2026-11-03T00:00:00.000Z', reviews: [blocked(1, 1)] })
+    const history = reviewHistory('specs/35-foo', dir)
+    assert.deepEqual(history.map(run => [run.startedAt.slice(0, 10), run.rounds, run.firstRoundIssues, run.planBytes]),
+      [['2026-11-02', 2, 7, 2000], ['2026-11-03', 1, 8, 2500]], 'the approved run and the other spec do not count')
+    markFresh('specs/35-foo', dir, new Date('2026-11-02T12:00:00.000Z'))
+    assert.deepEqual(reviewHistory('specs/35-foo', dir).map(run => run.startedAt.slice(0, 10)), ['2026-11-03'])
+    assert.match(historyLines(history).join('\n'), /## Earlier runs of this plan[\s\S]*2 round\(s\), first round 7 blocking issue\(s\), plan 2 KB/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('convergence: the total of rounds, a first round that does not improve, and a plan that keeps growing', () => {
+  const run = (rounds, firstRoundIssues, planBytes = 40_000) => ({ dir: 'r', startedAt: '', rounds, firstRoundIssues, approved: false, planBytes })
+  assert.equal(convergenceProblem([]), null)
+  assert.equal(convergenceProblem([run(5, 10)], { planBytes: 50_000 }), null, 'one run that grew by a quarter')
+  assert.match(convergenceProblem([run(5, 10), run(5, 6)]), /已经评审了 10 轮（2 次运行）仍未通过，达到累计上限 10 轮/u)
+  assert.equal(convergenceProblem([run(5, 10), run(5, 6)], { maxTotalRounds: 0 }), null, '0 = no limit')
+  assert.equal(convergenceProblem([run(5, 10), run(2, 6)]), null, 'the first round improved')
+  assert.match(convergenceProblem([run(5, 7), run(2, 7)]), /连续两次运行的第 1 轮评审，阻塞问题没有减少（7 → 7）/u)
+  assert.equal(convergenceProblem([run(5, 7), run(0, null)]), null, 'a run without a review says nothing')
+  assert.match(convergenceProblem([run(5, 10)], { planBytes: 64_000 }), /从 39 KB 增长到 63 KB（\+60%）/u)
+  assert.match(convergenceStop('x'), /^评审不收敛：x。没有交给兜底会话[\s\S]*加 --fresh 重新评审/u)
+})
+
+test('a review that does not converge is the user\'s: no fallback, no other run', async () => {
+  const { deps, calls } = refineWorld({ runs: [runResult('unresolved')] })
+  let checks = 0
+  deps.convergence = () => (checks++ === 0 ? null : '连续两次运行的第 1 轮评审，阻塞问题没有减少（7 → 7）')
+  const result = await refineSpec(refineOptions(), deps)
+  assert.equal(calls.runs, 1)
+  assert.equal(calls.fallback.length, 0)
+  assert.equal(result.result, 'unresolved')
+  assert.match(result.stopReason, /^评审不收敛：连续两次运行的第 1 轮评审，阻塞问题没有减少/u)
+  assert.match(mailFor({ ...result, spec: result.shown }).text, /说明：评审不收敛/u)
+})
+
+test('a plan whose review already does not converge is not reviewed again until --fresh', async () => {
+  const { deps, calls } = refineWorld({ runs: [] })
+  deps.convergence = () => '这份 plan 自上次通过以来已经评审了 10 轮（2 次运行）仍未通过，达到累计上限 10 轮'
+  deps.notReviewed = outcome => ({ ...runResult('unresolved'), outcome, rounds: [], reportFile: null, runDir: null })
+  const result = await refineSpec(refineOptions(), deps)
+  assert.equal(calls.runs, 0)
+  assert.equal(calls.fallback.length, 0)
+  assert.equal(result.result, 'unresolved')
+  assert.match(result.outcome, /^评审不收敛，没有再评审：这份 plan/u)
+  assert.match(result.stopReason, /加 --fresh 重新评审/u)
+})
+
+test('decisions are still handed to the session, and a stalled review after a rerun says why it stopped', async () => {
+  const decisions = [{ source: '第 1 轮评审', text: '### R1-2：要不要保留旧接口' }]
+  let world = refineWorld({ runs: [runResult('approved', { decisions })], answers: [{ decision: fixDecision('give-up') }] })
+  let decisionChecks = 0
+  world.deps.convergence = () => (decisionChecks++ === 0 ? null : 'x')
+  let result = await refineSpec(refineOptions(), world.deps)
+  assert.equal(world.calls.fallback.length, 1)
+  assert.equal(result.convergence, null)
+  world = refineWorld({ runs: [runResult('unresolved'), runResult('unresolved')], answers: [{ decision: fixDecision('rerun') }] })
+  let checks = 0
+  world.deps.convergence = () => (checks++ < 2 ? null : '累计上限')
+  result = await refineSpec(refineOptions(), world.deps)
+  assert.equal(world.calls.runs, 2)
+  assert.equal(result.stopReason, `兜底会话处理 1 轮后仍然需要你处理。 ${convergenceStop('累计上限')}`)
+  assert.equal(world.calls.handover.length, 1, 'the session still sums up for the user')
+})
+
+test('the fallback prompt lists the earlier runs and gives up on a review that does not converge', () => {
+  const history = [{ dir: '.plan-refine-logs/35-foo-a', startedAt: '', rounds: 5, firstRoundIssues: 9, approved: false, planBytes: 50_000 }]
+  const context = {
+    title: 'M35', spec: 'specs/35-foo', repo: '/repo', documents: ['specs/35-foo/plan.md'], outcome: 'x', problems: [], reportFile: null,
+    runDir: null, logFile: 'log', continueCommand: 'c', rerunCommand: 'r', kind: 'unresolved', round: 1, maxRounds: 2,
+    slot: { file: '/a.json', nonce: 'n' }, history,
+  }
+  const prompt = fixPrompt(context)
+  assert.match(prompt, /## Earlier runs of this plan[\s\S]*`\.plan-refine-logs\/35-foo-a`: 5 round\(s\), first round 9 blocking issue\(s\), plan 49 KB/u)
+  assert.match(prompt, /Give up, do not rerun, when the review does not converge[\s\S]*`--fresh`/u)
+  assert.match(followUpPrompt({ ...context, round: 2 }), /## Earlier runs of this plan/u)
+  assert.doesNotMatch(fixPrompt({ ...context, history: [] }), /## Earlier runs of this plan/u)
+})
