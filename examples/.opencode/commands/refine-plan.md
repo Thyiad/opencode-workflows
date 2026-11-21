@@ -40,7 +40,7 @@ For round `n` = 1, 2, … up to the maximum:
    - in the last round: `This is the last round: whatever you list as blocking goes to the user unresolved.`
 
    Do not summarize the plan for the reviewer or argue for it; it reads the documents itself.
-3. Save the reviewer's complete response, verbatim and unedited, with the write tool to `<run>/round-<n>-review.md`. If `plan-reviewer-fallback` gave it, also write the single line `plan-reviewer-fallback` to `<run>/round-<n>-reviewer`.
+3. Save the reviewer's complete response, verbatim and unedited, with the write tool to `<run>/round-<n>-review.md`.
 4. The verdict is the first line of that response:
    - `APPROVED`: go to step 3 (Finish).
    - `CHANGES_REQUESTED` in the last round: go to step 3 (Finish); the remaining issues go to the user.
@@ -51,10 +51,10 @@ A review counts only if it is the response of the reviewer subagent in this sess
 ## When the reviewer fails
 
 - It answers with neither verdict: invoke the same reviewer once more with the same message. If it still gives no verdict, stop and report the blocker.
-- The invocation fails with a transient network or server error (timeout, connection reset, 5xx, interrupted stream): retry the same reviewer once. If that also fails transiently, treat the model as unavailable.
-- Its model is unavailable (model or provider not found, authentication failure, quota or rate limit, provider outage): switch to the `plan-reviewer-fallback` subagent with the identical message, and use it for every remaining round. If the fallback is unavailable too, stop and report the blocker.
+- The invocation fails with a transient network or server error (timeout, connection reset, 5xx, interrupted stream): retry the same reviewer once. If the retry fails, stop and report the blocker.
+- For any other invocation failure, stop and report the blocker.
 
-A `CHANGES_REQUESTED` verdict is not a failure, and repository, permission or tool errors are not a reason to switch reviewers. When you stop, run step 3.2 anyway if at least one review was saved, so the user gets the report.
+When you stop after a failure, run step 3.2 anyway if at least one review was saved, so the user gets the report.
 
 # 3. Finish
 

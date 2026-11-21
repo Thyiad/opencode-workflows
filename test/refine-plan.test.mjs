@@ -233,7 +233,7 @@ test('the report lists rounds, changed documents, unresolved issues and the diff
   assert.match(report, /1 分 5 秒/u)
 })
 
-test('the example agents and command: editor drives, reviewer and fallback stay read-only twins', () => {
+test('the example agents and command: editor drives, reviewer stays read-only', () => {
   const read = path => readFileSync(join(EXAMPLES, path), 'utf8')
   const command = splitFrontmatter(read('.opencode/commands/refine-plan.md'))
   assert.equal(command.fields.agent, 'plan-editor')
@@ -243,20 +243,12 @@ test('the example agents and command: editor drives, reviewer and fallback stay 
 
   const editor = read('.opencode/agents/plan-editor.md')
   assert.equal(splitFrontmatter(editor).fields.mode, 'primary')
-  for (const agent of ['plan-reviewer', 'plan-reviewer-fallback']) {
-    assert.ok(editor.includes(`action: subagent, resource: ${agent}, effect: allow`), agent)
-  }
+  assert.ok(editor.includes('action: subagent, resource: plan-reviewer, effect: allow'))
   for (const step of ['--start', '--check', '--finish']) assert.ok(editor.includes(`"refine-plan ${step} *"`), step)
 
   const reviewer = read('.opencode/agents/plan-reviewer.md')
-  const fallback = read('.opencode/agents/plan-reviewer-fallback.md')
-  for (const [name, text] of [['plan-reviewer', reviewer], ['plan-reviewer-fallback', fallback], ['plan-editor', editor]]) {
-    assert.match(splitFrontmatter(text).fields.model ?? '', /^[\w-]+\/[\w.-]+(#\w+)?$/u, name)
-  }
   assert.equal(splitFrontmatter(reviewer).fields.mode, 'subagent')
   assert.doesNotMatch(reviewer, /action: (edit|subagent)[^\n]*effect: allow/u, 'the reviewer stays read-only')
-  const strip = text => text.split('\n').filter(line => !/^(description|model):|^# Keep identical/u.test(line)).join('\n')
-  assert.equal(strip(fallback), strip(reviewer), 'plan-reviewer-fallback.md differs from plan-reviewer.md beyond description and model')
 })
 
 const MODELS = { 'plan-editor': 'e/m#y', 'plan-reviewer': 'r/m#x', 'plan-reviewer-fallback': 'f/m#z' }
@@ -309,6 +301,7 @@ test('the command steps: --start, --check per round, --finish writes the report 
     round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n', { edit: `${PLAN}补一句。\n`,
       response: '## 处理结果\n\n### R1-1：缺一句\n- 结论：已修改\n\n### R1-2：要不要做\n- 结论：需人工决定\n- 理由：这是产品决定\n' })
     round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R2-1：还缺\n\n## 需人工决定\n\n### R2-2：要不要做\n')
+    // Older runs recorded which reviewer produced each verdict.
     writeFileSync(join(runDir, 'round-2-reviewer'), 'plan-reviewer-fallback\n')
     writeFileSync(join(runDir, 'report-body.md'), '## 概要\n\n补了一句。\n')
     const rounds = readRounds(runDir, dir)
@@ -448,6 +441,13 @@ const FAKE_OPENCODE = `#!/usr/bin/env node
 const { appendFileSync, mkdirSync, writeFileSync } = require('node:fs')
 const { execFileSync } = require('node:child_process')
 const args = process.argv.slice(2)
+if (args.join(' ') === 'debug agents --standalone') {
+  console.log(JSON.stringify([
+    { id: 'plan-editor', model: { providerID: 'deepseek', id: 'deepseek-flash', variant: 'max' } },
+    { id: 'plan-reviewer', model: { providerID: 'test', id: 'configured-reviewer', variant: 'high' } },
+  ]))
+  process.exit(0)
+}
 if (args[0] === '--version') { console.log('2.0.18'); process.exit(0) }
 let prompt = ''
 process.stdin.on('data', chunk => { prompt += chunk })
@@ -469,7 +469,6 @@ process.stdin.on('end', () => {
     const approve = fixedByClaude ? n === 1 : !env.FAKE_LIMIT && !env.FAKE_OVER && n === 2
     const verdict = env.FAKE_BAD_VERDICT ? 'LGTM' : approve ? 'APPROVED' : 'CHANGES_REQUESTED'
     writeFileSync(run + '/round-' + n + '-review.md', verdict + '\\n\\n## 阻塞问题\\n\\n### R' + n + '-1：缺少说明\\n' + (approve ? '\\n## 非阻塞建议\\n\\n- 可以再短一点\\n' : ''))
-    if (env.FAKE_FALLBACK) writeFileSync(run + '/round-' + n + '-reviewer', 'plan-reviewer-fallback\\n')
     if (approve && env.FAKE_EDIT_AFTER) appendFileSync(spec + '/plan.md', '\\n审过之后又改\\n')
     if (approve || env.FAKE_BAD_VERDICT || (n === max && !env.FAKE_OVER)) break
     if (env.FAKE_CRASH) process.exit(2)
@@ -486,7 +485,7 @@ process.stdin.on('end', () => {
 
 function fakeRepo() {
   const dir = tempRepo()
-  for (const path of ['.opencode/commands/refine-plan.md', '.opencode/agents/plan-editor.md', '.opencode/agents/plan-reviewer.md', '.opencode/agents/plan-reviewer-fallback.md']) {
+  for (const path of ['.opencode/commands/refine-plan.md', '.opencode/agents/plan-editor.md', '.opencode/agents/plan-reviewer.md']) {
     mkdirSync(dirname(join(dir, path)), { recursive: true })
     copyFileSync(join(EXAMPLES, path), join(dir, path))
   }
@@ -578,12 +577,12 @@ test('end to end: an agent that never started a run fails without a report', uni
   assert.ok(!existsSync(join(dir, 'specs/35-foo/refine-report.md')))
 }))
 
-test('end to end: the fallback reviewer is named in the report; --also reaches the command', unix, () => withFakeRepo(async dir => {
+test('end to end: the configured reviewer model is named in the report; --also reaches the command', unix, () => withFakeRepo(async dir => {
   mkdirSync(join(dir, 'docs'))
   writeFileSync(join(dir, 'docs/API.md'), '# API\n')
-  const { code, output } = await runRefine(dir, ['specs/35-foo', '--also', 'docs/API.md'], { FAKE_FALLBACK: '1' })
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--also', 'docs/API.md'])
   assert.equal(code, 0, output)
-  assert.match(report(dir), /`blackaicoding\/claude-opus-5`/u)
+  assert.match(report(dir), /`test\/configured-reviewer#high`/u)
   const runDir = readdirSync(join(dir, '.plan-refine-logs')).find(name => !name.endsWith('.log'))
   assert.ok(existsSync(join(dir, '.plan-refine-logs', runDir, 'baseline/docs/API.md')))
 }))
@@ -634,7 +633,7 @@ test('end to end: a batch reports every failure and exits 1', unix, () => withFa
   }
 }))
 
-test('end to end: a batch --dry-run lists the plans without running opencode', () => withFakeRepo(async dir => {
+test('end to end: a batch --dry-run lists the plans without starting a review', unix, () => withFakeRepo(async dir => {
   mkdirSync(join(dir, 'specs/36-bar'))
   writeFileSync(join(dir, 'specs/36-bar/plan.md'), PLAN)
   const { code, output } = await runRefine(dir, ['--only', '35,36', '--dry-run'])
@@ -694,7 +693,7 @@ function fakeRepos() {
   execFileSync('git', ['init', '-q', '-b', 'feat/test'], { cwd: target })
   execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: target })
   execFileSync('git', ['config', 'user.name', 'test'], { cwd: target })
-  for (const path of ['.opencode/commands/refine-plan.md', '.opencode/agents/plan-editor.md', '.opencode/agents/plan-reviewer.md', '.opencode/agents/plan-reviewer-fallback.md']) {
+  for (const path of ['.opencode/commands/refine-plan.md', '.opencode/agents/plan-editor.md', '.opencode/agents/plan-reviewer.md']) {
     mkdirSync(dirname(join(target, path)), { recursive: true })
     copyFileSync(join(hubDir, path), join(target, path))
   }
