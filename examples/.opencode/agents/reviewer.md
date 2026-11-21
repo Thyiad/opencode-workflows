@@ -2,7 +2,7 @@
 description: Independently review the implementation against plan.md and report blocking issues
 mode: subagent
 
-model: openai/gpt-6.1-sol#xhigh
+# Review model: .opencode/opencode.jsonc reads ~/.config/opencode/review-model.
 
 # OpenCode v2 permission rules: the LAST matching rule wins, so the catch-all
 # deny comes first and the exceptions follow it. Read-only: no edits, no
