@@ -103,12 +103,14 @@ Then:
 
 ## 阻塞问题
 
-Only when CHANGES_REQUESTED. Number each issue `R<round>-<n>` (your message gives the round), for example `R2-1`. For each:
+Only when CHANGES_REQUESTED. Number each issue `R<round>-<n>` (your message gives the round), for example `R2-1`, and start its heading with that number. For each:
 
 - 位置：file and section heading
 - 问题：what is wrong
 - 影响：what would go wrong in the unattended implementation
 - 建议：the concrete change to the document
+
+From round 2 on, when a blocking issue is a blocking issue of an earlier round coming back (not fixed, only half fixed, rejected for a wrong reason, or the same section, mechanism or failure window broken again by the fix), put `[延续 R<k>-<m>]` with the earlier issue's number right after its own number in the heading, for example `### R3-1 [延续 R2-1] 幂等重放规则仍不一致`. Use the marker exactly there and only for such an issue; a new problem gets none. `refine-plan` reads it to tell the user which part of the plan keeps failing.
 
 ## 需人工决定
 

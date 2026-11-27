@@ -61,7 +61,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
   --skip-refine                 不评审，直接实现（plan 已经评审过）
   --dry-run                     只列出每个里程碑要做什么
   -h, --help                    显示本说明
-只给 refine-plan：--max-rounds、--max-total-rounds、--also、--accept-decisions、--fresh（只对这一次生效，接着跑的命令里不带）
+只给 refine-plan：--max-rounds、--max-total-rounds、--max-growth、--also、--accept-decisions、--fresh（只对这一次生效，接着跑的命令里不带）
 两边都给：--fix-rounds、--claude-timeout-minutes、--notify-config、--no-handover、
           --agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
@@ -71,7 +71,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 `
 
 // Option → whether it takes a value.
-const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--also', true], ['--accept-decisions', false], ['--fresh', false]])
+const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--fresh', false]])
 // Given once: the printed command to continue must not start the convergence count anew again.
 const ONCE = new Set(['--fresh'])
 const SHARED = new Map([
