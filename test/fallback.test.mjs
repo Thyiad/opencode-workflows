@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import test from 'node:test'
 import {
   DEFAULT_FALLBACK_MODEL, SUMMARY_RULES, apiClient, connect, decisionSlot, fallbackSettings, handover, humanRules, modelProblem, parseModel,
@@ -122,24 +122,26 @@ test('connect refuses a service older than the API it needs; the model must exis
 // ---- rules -------------------------------------------------------------------
 
 test('permissions: denials while unattended, asks for the user, nothing at all for the summary', () => {
-  const rules = unattendedRules({ directory: '/work/app', protect: ['specs/**/plan.md', '../lib/docs/API.md'] })
+  const work = join(tmpdir(), 'work').split(sep).join('/')
+  const directory = `${work}/app`
+  const rules = unattendedRules({ directory, protect: ['specs/**/plan.md', '../lib/docs/API.md'] })
   const has = (action, resource, effect) => rules.some(rule => rule.action === action && rule.resource === resource && rule.effect === effect)
   assert.ok(has('question', '*', 'deny'))
   assert.ok(has('subagent', '*', 'deny'), 'no subagent while unattended: its session would not be followed or stopped')
   assert.ok(has('shell', 'git commit *', 'deny') && has('shell', 'git push *', 'deny') && has('shell', 'git reset *', 'deny'))
   assert.ok(has('shell', 'run-milestones-auto *', 'deny') && has('shell', 'opencode *', 'deny'), 'no recursion into the workflows')
-  assert.ok(has('edit', 'specs/*/plan.md', 'deny') && has('edit', '/work/app/specs/*/plan.md', 'deny'))
-  assert.ok(has('edit', '/work/lib/docs/API.md', 'deny'))
+  assert.ok(has('edit', 'specs/*/plan.md', 'deny') && has('edit', `${directory}/specs/*/plan.md`, 'deny'))
+  assert.ok(has('edit', `${work}/lib/docs/API.md`, 'deny'))
   assert.ok(!rules.some(rule => rule.action === '*' || rule.effect === 'allow'), 'nothing is allowed beyond the agent\'s own rules')
-  const scoped = unattendedRules({ directory: '/work/app', editable: ['specs/35-foo/plan.md'], answerDir: '/work/app/.plan-refine-logs/fallback/run/35-foo' })
+  const scoped = unattendedRules({ directory, editable: ['specs/35-foo/plan.md'], answerDir: `${directory}/.plan-refine-logs/fallback/run/35-foo` })
   assert.deepEqual(scoped.filter(rule => rule.action === 'edit').map(rule => `${rule.effect} ${rule.resource}`).slice(0, 3),
-    ['deny *', 'allow specs/35-foo/plan.md', 'allow /work/app/specs/35-foo/plan.md'])
+    ['deny *', 'allow specs/35-foo/plan.md', `allow ${directory}/specs/35-foo/plan.md`])
   assert.ok(scoped.some(rule => rule.resource === '.plan-refine-logs/fallback/run/35-foo/*' && rule.effect === 'allow'))
-  const human = humanRules({ directory: '/work/app', protect: ['specs/**/plan.md'] })
+  const human = humanRules({ directory, protect: ['specs/**/plan.md'] })
   assert.ok(human.every(rule => rule.effect === 'ask'))
   assert.ok(!human.some(rule => rule.action === 'question' || rule.action === 'subagent'), 'handed over: questions and subagents follow the agent\'s own rules again')
   assert.ok(scoped.some(rule => rule.action === 'subagent' && rule.effect === 'deny'))
-  assert.ok(!humanRules({ directory: '/work/app', editable: ['specs/35-foo/plan.md'] }).some(rule => rule.action === 'subagent'))
+  assert.ok(!humanRules({ directory, editable: ['specs/35-foo/plan.md'] }).some(rule => rule.action === 'subagent'))
   assert.deepEqual(SUMMARY_RULES, [{ action: '*', resource: '*', effect: 'deny' }])
 })
 
@@ -449,7 +451,7 @@ test('the handover: read-only summary turn first, then the user\'s rules and a m
     const lines = sessionLines({ session: { ...first.session, stopped: true }, endpoint: { url: fake.url, version: '2.2.7', explicit: false }, handedOver: result }).join('\n')
     assert.match(lines, /「HARNESS · M22 实现失败兜底 · 11-15 09:30 · 待你处理」/u)
     assert.match(lines, new RegExp(`会话 ID：${first.session.id}`, 'u'))
-    assert.match(lines, new RegExp(`项目目录：${space.repo.replaceAll('/', '\\/')}`, 'u'))
+    assert.ok(lines.includes(`项目目录：${space.repo}\n`))
     assert.match(lines, /手机：在已配对的 OpenCode App 里打开项目/u)
     assert.match(lines, new RegExp(`opencode --session ${first.session.id} `, 'u'))
     assert.match(lines, /会话整理的待决事项：\n {2}1\. 要不要保留旧接口/u)

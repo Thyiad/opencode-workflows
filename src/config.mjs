@@ -16,6 +16,10 @@
 //                                                  // besides specs/**/plan.md and specs/00-conventions.md
 //     "machineNotes": ["…"],              // facts about this machine for the unattended fallback session
 //     "pipelinesDir": "scripts/pipelines", // where run-gated-stages finds <name>.json
+//     "planSize": {                       // size of a plan.md in bytes (`wc -c`), for refine-plan; 0 = no limit
+//       "warnBytes": 35000,               // over it the reviewer names what to split out or cut (not blocking)
+//       "maxBytes": 50000                 // over it the plan is not reviewed: split or cut it first
+//     },
 //     "fallback": {                       // the OpenCode fallback session (fallback.mjs)
 //       "model": "gogogo/claude-opus-5-5", // provider/model[#variant]; --fallback-model and
 //                                          // OPENCODE_WORKFLOWS_FALLBACK_MODEL take precedence
@@ -27,6 +31,9 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
 
 export const CONFIG_FILE = join('.opencode', 'workflows.json')
+
+// Chinese text takes 3 bytes per character, so 50000 bytes are about 17000 characters.
+export const DEFAULT_PLAN_SIZE = Object.freeze({ warnBytes: 35_000, maxBytes: 50_000 })
 
 // The top level of the git repository containing `dir`, or `dir` itself when it
 // is not in one (the command then reports what is missing).
@@ -62,6 +69,17 @@ export function loadConfig(repo) {
     const unknown = Object.keys(fallback).filter(key => key !== 'model' && key !== 'agent')
     if (unknown.length) problems.push(`fallback 只认 model、agent（多出：${unknown.join('、')}）`)
   }
+  const planSize = raw.planSize ?? {}
+  if (planSize === null || typeof planSize !== 'object' || Array.isArray(planSize)) problems.push('planSize 必须是对象')
+  else {
+    for (const key of ['warnBytes', 'maxBytes']) {
+      if (planSize[key] !== undefined && !(Number.isInteger(planSize[key]) && planSize[key] >= 0)) problems.push(`planSize.${key} 必须是非负整数（0 = 不限）`)
+    }
+    const unknown = Object.keys(planSize).filter(key => key !== 'warnBytes' && key !== 'maxBytes')
+    if (unknown.length) problems.push(`planSize 只认 warnBytes、maxBytes（多出：${unknown.join('、')}）`)
+  }
+  const sizes = { ...DEFAULT_PLAN_SIZE, ...(problems.some(problem => problem.startsWith('planSize')) ? {} : planSize) }
+  if (sizes.warnBytes > 0 && sizes.maxBytes > 0 && sizes.warnBytes > sizes.maxBytes) problems.push('planSize.warnBytes 不能大于 planSize.maxBytes')
   if (problems.length > 0) throw new Error(`${file} 有误：${problems.join('；')}`)
   return {
     file,
@@ -72,6 +90,7 @@ export function loadConfig(repo) {
     machineNotes: raw.machineNotes ?? [],
     pipelinesDir: join(repo, raw.pipelinesDir ?? join('scripts', 'pipelines')),
     fallback: { model: fallback.model ?? null, agent: fallback.agent ?? null },
+    planSize: sizes,
   }
 }
 

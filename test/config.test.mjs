@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { isMain, loadConfig, missingEnv, repoRootOf } from '../src/config.mjs'
+import { DEFAULT_PLAN_SIZE, isMain, loadConfig, missingEnv, repoRootOf } from '../src/config.mjs'
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 
@@ -101,6 +101,32 @@ test('run-milestones works on the repository of the current directory', () => {
     assert.equal(result.status, 0, result.stderr)
     assert.match(result.stdout, /01-first {2}· 待执行/u)
     assert.doesNotMatch(result.stdout, /oauth-old/u)
+  } finally {
+    rmSync(repo, { recursive: true, force: true })
+  }
+})
+
+test('settings: planSize has the 35000 / 50000 defaults, takes overrides and rejects nonsense', () => {
+  const repo = tempRepo()
+  const write = value => writeFileSync(join(repo, '.opencode/workflows.json'), JSON.stringify(value))
+  try {
+    assert.deepEqual(loadConfig(repo).planSize, { warnBytes: 35_000, maxBytes: 50_000 })
+    assert.deepEqual(DEFAULT_PLAN_SIZE, { warnBytes: 35_000, maxBytes: 50_000 })
+    mkdirSync(join(repo, '.opencode'))
+    write({ planSize: { maxBytes: 60_000 } })
+    assert.deepEqual(loadConfig(repo).planSize, { warnBytes: 35_000, maxBytes: 60_000 }, 'one line overridden, the other kept')
+    write({ planSize: { warnBytes: 0, maxBytes: 0 } })
+    assert.deepEqual(loadConfig(repo).planSize, { warnBytes: 0, maxBytes: 0 }, '0 = no limit')
+    write({ planSize: { warnBytes: 40_000, maxBytes: 30_000 } })
+    assert.throws(() => loadConfig(repo), /planSize\.warnBytes 不能大于 planSize\.maxBytes/u)
+    write({ planSize: { maxBytes: -1 } })
+    assert.throws(() => loadConfig(repo), /planSize\.maxBytes 必须是非负整数/u)
+    write({ planSize: { maxBytes: '50KB' } })
+    assert.throws(() => loadConfig(repo), /planSize\.maxBytes 必须是非负整数/u)
+    write({ planSize: { max: 1 } })
+    assert.throws(() => loadConfig(repo), /planSize 只认 warnBytes、maxBytes（多出：max）/u)
+    write({ planSize: [] })
+    assert.throws(() => loadConfig(repo), /planSize 必须是对象/u)
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }

@@ -227,7 +227,7 @@ If the retry fails or the reviewer invocation fails for any other reason, stop a
 
 # 7. Loop safety
 
-At most 6 review rounds per milestone. Only completed `APPROVED` or `CHANGES_REQUESTED` verdicts count as review rounds; failed invocations and retries that return neither verdict do not. If the reviewer still returns CHANGES_REQUESTED after the 6th round, stop and report the remaining blocking issues instead of continuing.
+At most 3 review rounds per milestone. Only completed `APPROVED` or `CHANGES_REQUESTED` verdicts count as review rounds; failed invocations and retries that return neither verdict do not. If the reviewer still returns CHANGES_REQUESTED after the 3rd round, stop and report the remaining blocking issues instead of continuing.
 
 Never run anything that does not terminate on its own: no watch modes (run test runners in their run-once mode, for example `vitest run`), no dev servers (`dev` scripts are denied), no interactive commands. Prefer one simple command per call; avoid `cd` and `&&` chains, use `pnpm --filter <package>` or `pnpm --dir <directory>` instead.
 
