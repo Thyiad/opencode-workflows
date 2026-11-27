@@ -369,6 +369,24 @@ export function acceptanceCommands(planText) {
   return commands
 }
 
+export function agentModels(repo, names) {
+  const opencode = process.env.OPENCODE_BIN || 'opencode'
+  const args = ['debug', 'agents', '--standalone']
+  const windows = process.platform === 'win32'
+  const result = spawnSync(windows ? windowsShellCommand(opencode, args) : opencode, windows ? [] : args, {
+    cwd: repo, encoding: 'utf8', shell: windows, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+  })
+  if (result.status !== 0) throw new Error(`无法读取 OpenCode agent 配置：${result.error?.message ?? result.stderr.trim()}`)
+  const agents = JSON.parse(result.stdout)
+  const models = {}
+  for (const name of names) {
+    const model = agents.find(agent => agent.id === name)?.model
+    if (!model?.providerID || !model.id) throw new Error(`找不到 ${name} 的模型。请检查 OpenCode agent 配置和它引用的模型文件。`)
+    models[name] = `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ''}`
+  }
+  return models
+}
+
 // The top-level `key: value` scalars of a Markdown file's YAML frontmatter and
 // the body after it. Enough for the keys the runner reads (agent, model).
 export function splitFrontmatter(text) {
@@ -1129,9 +1147,11 @@ async function main() {
       if (!command.agent) fail(`${commandFile} 的 frontmatter 没有写 agent。`, milestone, false)
       // `opencode run --agent` keeps the session's default model instead of the
       // agent's own, so the model is passed explicitly (command first, as in OpenCode).
-      const agentFile = join(target.cwd, '.opencode', 'agents', `${command.agent}.md`)
-      const model = command.model ?? (existsSync(agentFile) ? splitFrontmatter(readFileSync(agentFile, 'utf8')).fields.model : null)
-      if (!model) fail(`找不到 ${command.agent} 的模型：${agentFile} 的 frontmatter 需要写 model。`, milestone, false)
+      let model = command.model
+      if (!model) {
+        try { model = agentModels(target.cwd, [command.agent])[command.agent] }
+        catch (error) { fail(error.message, milestone, false) }
+      }
       let prompt = command.prompt + unattendedNote() + validationNote()
       if (resume.resuming) {
         prompt += resumeNote({ spec: target.spec, changes, previousLog: previousLogOf(milestone.name, logFile), review: resume.review })
