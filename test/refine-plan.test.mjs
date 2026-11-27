@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -12,6 +12,7 @@ import {
   outcomeOf, outsideScope, parseArgs, parseVerdict, pendingKind, readRounds, refinableSpecs, refineCommand, refineSpec, renderReport, repoPath, resultsRecord, runDirsSince,
   reviewedRecord, section, startRun, worstResult, worktreeSnapshot,
   DEFAULT_MAX_TOTAL_ROUNDS, convergenceProblem, convergenceStop, historyLines, markFresh, reviewHistory,
+  DEFAULT_MAX_GROWTH, MIN_GROWTH_BYTES, continuedIssues, growthProblem, repeatedBlocking, stopReasons, unattendedNote,
 } from '../src/refine-plan.mjs'
 import { repoRootOf } from '../src/config.mjs'
 import { splitFrontmatter } from '../src/run-milestones.mjs'
@@ -255,10 +256,10 @@ test('the example agents and command: editor drives, reviewer stays read-only', 
 const MODELS = { 'plan-editor': 'e/m#y', 'plan-reviewer': 'r/m#x', 'plan-reviewer-fallback': 'f/m#z' }
 
 // A temporary repository with specs/35-foo/plan.md and a started run.
-function startedRepo({ maxRounds = 2 } = {}) {
+function startedRepo({ maxRounds = 2, plan = PLAN } = {}) {
   const dir = tempRepo()
   mkdirSync(join(dir, 'specs/35-foo'), { recursive: true })
-  writeFileSync(join(dir, 'specs/35-foo/plan.md'), PLAN)
+  writeFileSync(join(dir, 'specs/35-foo/plan.md'), plan)
   writeFileSync(join(dir, '.gitignore'), '.plan-refine-logs/\ndocs/ignored/\n')
   execFileSync('git', ['add', '.'], { cwd: dir })
   execFileSync('git', ['commit', '-qm', 'init'], { cwd: dir })
@@ -436,6 +437,205 @@ test('the final check: missing --check, missing or extra rounds, reviews without
   }
 })
 
+// ---- the guards of --check ------------------------------------------------------
+
+const PLAN_BYTES = Buffer.byteLength(PLAN)
+const PLAN_PATH = 'specs/35-foo/plan.md'
+// A plan of 4000 bytes: growing by a quarter is more than MIN_GROWTH_BYTES.
+const BIG = `${PLAN}${'y'.repeat(4000 - PLAN_BYTES)}`
+const checkCli = runDir => spawnSync(process.execPath, [REFINE_PLAN, '--check', runDir], { cwd: dirname(dirname(runDir)), encoding: 'utf8' })
+
+// OPOC-DSH M67: the editor ran --check again without saving the review, so
+// every round was recorded as round 1 and nobody noticed until --finish.
+test('--check refuses to start a round while the review of the round it checked last is not saved', () => {
+  const { dir, runDir } = startedRepo({ maxRounds: 5 })
+  try {
+    const first = checkRound(runDir, dir)
+    assert.equal(first.round, 1, 'round 1 needs no earlier review')
+    assert.equal(first.stopped, null)
+    assert.equal(first.check.ok, true)
+    const hash = createHash('sha1').update(PLAN).digest('hex')
+    assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'round-1-documents.json'), 'utf8')),
+      { documents: { 'specs/35-foo/plan.md': hash }, bytes: { 'specs/35-foo/plan.md': PLAN_BYTES } })
+    const before = readFileSync(join(runDir, 'round-1-documents.json'), 'utf8')
+
+    writeFileSync(join(dir, 'specs/35-foo/plan.md'), `${PLAN}改一句。\n`)
+    assert.throws(() => checkRound(runDir, dir), /第 1 轮已经执行过 --check，但这一轮的评审没有保存（\.plan-refine-logs\/35-foo-[^/]+\/round-1-review\.md 不存在）[\s\S]*原样保存[\s\S]*这次什么也没有记录/u)
+    const cli = checkCli(runDir)
+    assert.equal(cli.status, 1, cli.stdout + cli.stderr)
+    assert.match(cli.stderr, /这一轮的评审没有保存/u)
+    assert.equal(readFileSync(join(runDir, 'round-1-documents.json'), 'utf8'), before, 'nothing recorded')
+    assert.deepEqual(readdirSync(runDir).filter(name => name.startsWith('round-') || name === 'stopped.json'), ['round-1-documents.json'])
+
+    // The normal path: the review saved, then the next --check.
+    writeFileSync(join(runDir, 'round-1-review.md'), 'CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n')
+    const ok = checkCli(runDir)
+    assert.equal(ok.status, 0, ok.stdout + ok.stderr)
+    assert.match(ok.stdout, /第 2 轮评审前的文档版本已记录/u)
+    assert.ok(existsSync(join(runDir, 'round-2-documents.json')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('--check measures the documents itself and stops a run whose documents keep growing', () => {
+  const { dir, runDir, round } = startedRepo({ maxRounds: 5, plan: BIG })
+  try {
+    const quarter = `${BIG}${'x'.repeat(1000)}`
+    const half = `${BIG}${'x'.repeat(2000)}`
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n', { edit: quarter, response: '## 处理结果\n\n### R1-1：缺一句\n- 结论：已修改\n' })
+    // Up to the limit is fine: round 2 is recorded with the size it measured.
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R2-1：还缺一句\n', { edit: half, response: '## 处理结果\n\n### R2-1：还缺一句\n- 结论：已修改\n' })
+    assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'round-2-documents.json'), 'utf8')).bytes, { [PLAN_PATH]: Buffer.byteLength(quarter) })
+    assert.deepEqual(readRounds(runDir, dir).map(item => item.bytes[PLAN_PATH]), [4000, 5000])
+
+    const cli = checkCli(runDir)
+    assert.equal(cli.status, 3, cli.stdout + cli.stderr)
+    assert.match(cli.stdout, /■ 评审不收敛，在第 3 轮评审前停止：/u)
+    assert.match(cli.stdout, new RegExp(`\`specs/35-foo/plan\\.md\` 从 4000 字节 增长到 ${Buffer.byteLength(half)} 字节（\\+50%），超过 --max-growth 25%`, 'u'))
+    assert.match(cli.stdout, /不要再修改范围内的文档，也不要再调用评审员：直接执行第 3 步（Finish）[\s\S]*refine-plan --finish/u)
+    assert.ok(!existsSync(join(runDir, 'round-3-documents.json')), 'the stopped round is not recorded')
+    assert.ok(existsSync(join(runDir, 'stopped.json')))
+    // Asking again gives the same answer and records nothing.
+    const again = checkRound(runDir, dir)
+    assert.equal(again.round, 3)
+    assert.match(again.stopped.reasons[0], /\+50%/u)
+    assert.ok(!existsSync(join(runDir, 'round-3-documents.json')))
+
+    writeFileSync(join(runDir, 'report-body.md'), '## 概要\n\n越改越长。\n')
+    const result = finishRun(runDir, { cwd: dir, now: new Date('2026-10-05T01:02:00Z') })
+    assert.equal(result.approved, false)
+    assert.deepEqual(result.problems, [], 'the unreviewed edits of round 2 are explained by the stop')
+    assert.match(result.outcome, /^评审不收敛，在第 3 轮评审前停止（第 2 轮评审后的修改未经复核）：`specs\/35-foo\/plan\.md` 从/u)
+    assert.match(result.stalled, /超过 --max-growth 25%/u)
+    const text = readFileSync(join(dir, result.reportFile), 'utf8')
+    assert.ok(text.includes(`| 文档规模 | \`specs/35-foo/plan.md\`：评审前 4000 → 第 1 轮 4000 → 第 2 轮 ${Buffer.byteLength(quarter)} → 现在 ${Buffer.byteLength(half)} 字节（+50%） |`), text)
+    assert.equal(reviewedRecord(text), null)
+
+    writeFileSync(join(dir, 'specs/35-foo/plan.md'), `${half}停下以后又改。\n`)
+    assert.match(finishRun(runDir, { cwd: dir }).problems.join('\n'), /--check 在第 3 轮评审前停止之后又改了文档：specs\/35-foo\/plan\.md/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('the growth limit: one check for each document over the oldest baseline since the last approval, --max-growth (0 = no limit)', () => {
+  const at = (size, other) => ({ bytes: { [PLAN_PATH]: size, ...(other ? { 'docs/A.md': other } : {}) } })
+  const grow = (history, bytes, extra = {}) => stopReasons({ round: 2, rounds: [], history, bytes, ...extra })
+  assert.deepEqual(stopReasons({ round: 1, rounds: [], history: [at(4000)], bytes: { [PLAN_PATH]: 9000 } }), [], 'round 1 is never stopped')
+  assert.deepEqual(grow([at(4000)], { [PLAN_PATH]: 5000 }), [])
+  assert.match(grow([at(4000)], { [PLAN_PATH]: 5200 })[0], /^`specs\/35-foo\/plan\.md` 从 4000 字节 增长到 5200 字节（\+30%），超过 --max-growth 25%/u)
+  assert.deepEqual(grow([at(4000)], { [PLAN_PATH]: 5200 }, { maxGrowth: 40 }), [])
+  assert.deepEqual(grow([at(4000)], { [PLAN_PATH]: 9000 }, { maxGrowth: 0 }), [])
+  assert.deepEqual(grow([{ bytes: { [PLAN_PATH]: 0 } }], { [PLAN_PATH]: 9000 }), [], 'nothing to compare with')
+  // A short document may gain a few lines; only MIN_GROWTH_BYTES and more counts.
+  assert.equal(MIN_GROWTH_BYTES, 1024)
+  assert.deepEqual(grow([at(100)], { [PLAN_PATH]: 1100 }), [])
+  assert.equal(grow([at(100)], { [PLAN_PATH]: 1124 }).length, 1)
+  // Each document on its own: a big unchanged one does not hide a plan that keeps growing.
+  assert.equal(grow([at(4000, 100_000)], { [PLAN_PATH]: 5200, 'docs/A.md': 100_000 }).length, 1)
+  // The oldest baseline counts: this run's own baseline (the last) only grew 8%.
+  assert.equal(grow([at(4000), at(4800)], { [PLAN_PATH]: 5200 }).length, 1)
+  assert.match(growthProblem([at(4000), at(4800)], { [PLAN_PATH]: 5200 }), /从 4000 字节 增长到 5200 字节（\+30%）/u)
+
+  const { dir, runDir, round } = startedRepo({ maxRounds: 5 })
+  try {
+    assert.equal(JSON.parse(readFileSync(join(runDir, 'meta.json'), 'utf8')).maxGrowth, DEFAULT_MAX_GROWTH)
+    const unlimited = startRun({ spec: 'specs/35-foo', documents: ['specs/35-foo/plan.md'], title: 'M99：示例', models: MODELS,
+      maxRounds: 5, maxGrowth: 0, cwd: dir, now: new Date('2026-10-05T02:00:00Z') })
+    checkRound(unlimited, dir)
+    writeFileSync(join(unlimited, 'round-1-review.md'), 'CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n')
+    writeFileSync(join(dir, 'specs/35-foo/plan.md'), `${PLAN}${'x'.repeat(5000)}`)
+    assert.equal(checkRound(unlimited, dir).stopped, null)
+    // An older run without maxGrowth in meta.json gets the default.
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n')
+    const meta = JSON.parse(readFileSync(join(runDir, 'meta.json'), 'utf8'))
+    delete meta.maxGrowth
+    writeFileSync(join(runDir, 'meta.json'), JSON.stringify(meta))
+    assert.match(checkRound(runDir, dir).stopped.reasons[0], /超过 --max-growth 25%/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('--check counts the growth from the first run since the last approval, not from this run\'s own baseline', () => {
+  const dir = tempRepo()
+  try {
+    mkdirSync(join(dir, 'specs/35-foo'), { recursive: true })
+    writeFileSync(join(dir, '.gitignore'), '.plan-refine-logs/\n')
+    // An earlier run that did not approve, from a 4000-byte plan.
+    writeRun(dir, { startedAt: '2026-10-05T00:00:00.000Z', reviews: [blocked(1, 3)], planBytes: 4000 })
+    writeFileSync(join(dir, 'specs/35-foo/plan.md'), `${PLAN}${'x'.repeat(4800 - PLAN_BYTES)}`)
+    const runDir = startRun({ spec: 'specs/35-foo', documents: [PLAN_PATH], title: 'M99：示例', models: MODELS,
+      maxRounds: 5, cwd: dir, now: new Date('2026-10-05T01:00:00Z') })
+    assert.equal(checkRound(runDir, dir).stopped, null)
+    writeFileSync(join(runDir, 'round-1-review.md'), blocked(1, 2))
+    writeFileSync(join(dir, 'specs/35-foo/plan.md'), `${PLAN}${'x'.repeat(5200 - PLAN_BYTES)}`)
+    // +8% in this run, +30% since the first run.
+    assert.match(checkRound(runDir, dir).stopped.reasons[0], /`specs\/35-foo\/plan\.md` 从 4000 字节 增长到 5200 字节（\+30%），超过 --max-growth 25%（自上次通过或 --fresh 以来）/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('continued issues are read from the marker right after the issue number in the blocking section only', () => {
+  const review = [
+    'CHANGES_REQUESTED',
+    '',
+    '## 阻塞问题',
+    '',
+    '### R3-1 [延续 R2-1] 幂等重放规则仍不一致',
+    '- 问题：R2-1 仍未闭合，和 R1-4 也有关。',
+    '### **R3-2** 【延续 R2-2、R1-1】 成员建档',
+    '### R3-3：[延续：R2-3]',
+    '### R3-4 新问题',
+    '- 问题：延续 R2-4 的思路，但这是新问题。',
+    '### R3-5 幂等 [延续 R2-5]',
+    '',
+    '## 需人工决定',
+    '',
+    '### R3-6 [需人工决定] [延续 R2-6]',
+  ].join('\n')
+  assert.deepEqual([...continuedIssues(review, 3)], [['R3-1', ['R2-1']], ['R3-2', ['R2-2', 'R1-1']], ['R3-3', ['R2-3']]])
+  assert.deepEqual([...continuedIssues(review, 4)], [], 'only this round\'s issues')
+
+  const rounds = [
+    { round: 2, issues: ['R2-1', 'R2-2'], text: '' },
+    { round: 3, issues: ['R3-1', 'R3-2', 'R3-3'], text: review },
+  ]
+  assert.deepEqual(repeatedBlocking(rounds), [{ issue: 'R3-1', continues: ['R2-1'] }, { issue: 'R3-2', continues: ['R2-2'] }])
+  assert.deepEqual(repeatedBlocking([{ ...rounds[0], issues: ['R2-9'] }, rounds[1]]), [], 'the earlier issue did not block (需人工决定, say)')
+  assert.deepEqual(repeatedBlocking([{ ...rounds[0], round: 1, issues: ['R2-1'] }, rounds[1]]), [], 'not the round right before')
+  assert.deepEqual(repeatedBlocking(rounds.slice(1)), [])
+})
+
+test('--check stops a run whose blocking issue continues a blocking issue of the round before', () => {
+  const { dir, runDir, round } = startedRepo({ maxRounds: 5 })
+  try {
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1 幂等重放\n\n### R1-2 文件错误\n\n## 需人工决定\n\n### R1-3 [需人工决定] 录音\n',
+      { edit: `${PLAN}补规则。\n`, response: '## 处理结果\n\n### R1-1\n- 结论：已修改\n' })
+    // Continuing an issue that only waited for the user does not count.
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R2-1 新问题\n\n## 需人工决定\n\n### R2-2 [需人工决定] [延续 R1-3] 录音\n',
+      { response: '## 处理结果\n\n### R2-1\n- 结论：已修改\n' })
+    round('CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R3-1 [延续 R2-1] 新问题只修了一半\n',
+      { edit: `${PLAN}再补规则。\n`, response: '## 处理结果\n\n### R3-1\n- 结论：已修改\n' })
+    const cli = checkCli(runDir)
+    assert.equal(cli.status, 3, cli.stdout + cli.stderr)
+    assert.match(cli.stdout, /同一个阻塞问题连续两轮出现：第 3 轮的 R3-1 延续第 2 轮的 R2-1。应当围绕一条简单规则重写这一部分，或者交给用户决定，不要再打补丁/u)
+    assert.ok(!existsSync(join(runDir, 'round-4-documents.json')))
+    const result = finishRun(runDir, { cwd: dir })
+    assert.deepEqual(result.problems, [])
+    assert.match(result.outcome, /^评审不收敛，在第 4 轮评审前停止（第 3 轮评审后的修改未经复核）：同一个阻塞问题连续两轮出现/u)
+    // A review after the stop is caught.
+    writeFileSync(join(runDir, 'round-4-review.md'), 'APPROVED\n')
+    const late = finishRun(runDir, { cwd: dir })
+    assert.equal(late.approved, false)
+    assert.match(late.problems.join('\n'), /--check 在第 4 轮评审前停止之后又评审了/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 // A stand-in for opencode playing plan-editor under /refine-plan: it runs the
 // command's steps the way the agent is told to; FAKE_* switches make it misbehave.
 const FAKE_OPENCODE = `#!/usr/bin/env node
@@ -465,7 +665,10 @@ process.stdin.on('end', () => {
   const run = /记录目录：(\\S+)/.exec(started)[1]
   const rounds = env.FAKE_OVER ? max + 1 : max
   for (let n = 1; n <= rounds; n += 1) {
-    if (!env.FAKE_SKIP_CHECK) step('--check', run)
+    if (!env.FAKE_SKIP_CHECK) {
+      // Exit code 3: the review does not converge, so the agent goes straight to --finish.
+      try { console.log(step('--check', run)) } catch (error) { if (error.status !== 3) throw error; console.log(error.stdout); break }
+    }
     const fixedByClaude = /(CLAUDE|KIMI) FIXED/.test(require('node:fs').readFileSync(spec + '/plan.md', 'utf8'))
     const approve = fixedByClaude ? n === 1 : !env.FAKE_LIMIT && !env.FAKE_OVER && n === 2
     const verdict = env.FAKE_BAD_VERDICT ? 'LGTM' : approve ? 'APPROVED' : 'CHANGES_REQUESTED'
@@ -473,7 +676,7 @@ process.stdin.on('end', () => {
     if (approve && env.FAKE_EDIT_AFTER) appendFileSync(spec + '/plan.md', '\\n审过之后又改\\n')
     if (approve || env.FAKE_BAD_VERDICT || (n === max && !env.FAKE_OVER)) break
     if (env.FAKE_CRASH) process.exit(2)
-    appendFileSync(spec + '/plan.md', '\\nFIXED ' + n + '\\n')
+    appendFileSync(spec + '/plan.md', '\\nFIXED ' + n + '\\n' + (env.FAKE_GROW ? 'x'.repeat(2000) + '\\n' : ''))
     if (env.FAKE_EDIT_ALSO === spec) appendFileSync('docs/API.md', 'edited for ' + spec + '\\n')
     if (env.FAKE_STRAY) { mkdirSync(require('node:path').dirname(env.FAKE_STRAY), { recursive: true }); appendFileSync(env.FAKE_STRAY, 'stray\\n') }
     writeFileSync(run + '/round-' + n + '-response.md', '## 处理结果\\n\\n### R' + n + '-1\\n- 结论：已修改\\n')
@@ -548,6 +751,22 @@ test('end to end: the round limit is reported as unresolved (exit 3)', unix, () 
   assert.equal(code, 3, output)
   assert.match(report(dir), /达到 3 轮上限/u)
   assert.match(report(dir), /## 仍未解决的阻塞问题[\s\S]*R3-1/u)
+}))
+
+test('end to end: a plan that keeps growing stops at --check and goes to the user without Claude (exit 3)', unix, () => withFakeRepo(async dir => {
+  const { code, output } = await runRefine(dir, ['specs/35-foo', '--max-rounds', '3'], { FAKE_LIMIT: '1', FAKE_GROW: '1' })
+  assert.equal(code, 3, output)
+  assert.match(output, /■ 评审不收敛，在第 2 轮评审前停止/u)
+  assert.match(output, /说明：.*评审不收敛：`specs\/35-foo\/plan\.md` 从 \d+ 字节 增长到 \d+ 字节/u)
+  assert.match(report(dir), /\| 结论 \| 评审不收敛，在第 2 轮评审前停止（第 1 轮评审后的修改未经复核）/u)
+  assert.match(report(dir), /\| 文档规模 \| `specs\/35-foo\/plan\.md`：评审前 \d+ → 第 1 轮 \d+ → 现在 \d+ 字节/u)
+  assert.match(report(dir), /## 评审不收敛/u)
+  assert.doesNotMatch(output, /交给 Claude（第/u)
+  // The growth limit is passed on to --start; 0 lets the plan grow.
+  execFileSync('git', ['checkout', '-q', '--', '.'], { cwd: dir })
+  const unlimited = await runRefine(dir, ['specs/35-foo', '--max-rounds', '3', '--max-growth', '0', '--fresh'], { FAKE_LIMIT: '1', FAKE_GROW: '1' })
+  assert.equal(unlimited.code, 3, unlimited.output)
+  assert.match(report(dir), /达到 3 轮上限/u)
 }))
 
 test('end to end: rule breaking is a failed run, with the report still written', unix, async () => {
@@ -1138,13 +1357,16 @@ test('arguments: --fresh and --max-total-rounds; the command to continue never r
 })
 
 // A record directory as --start and the rounds leave it: `reviews` are the
-// review texts, round by round.
-function writeRun(dir, { spec = 'specs/35-foo', startedAt, reviews, planBytes = 1000 }) {
+// review texts, round by round; `checked` the rounds whose --check ran
+// (default: the reviewed ones); `meta` false leaves meta.json out, 'broken' cuts it short.
+function writeRun(dir, { spec = 'specs/35-foo', startedAt, reviews, planBytes = 1000, checked = null, meta = true }) {
   const runDir = join(dir, '.plan-refine-logs', `${basename(spec)}-${startedAt.replace(/[:.]/gu, '-')}`)
   mkdirSync(join(runDir, 'baseline', spec), { recursive: true })
   writeFileSync(join(runDir, 'baseline', spec, 'plan.md'), 'x'.repeat(planBytes))
-  writeFileSync(join(runDir, 'meta.json'), JSON.stringify({ spec, documents: [`${spec}/plan.md`], title: 'M35', models: {}, maxRounds: 5, startedAt }))
+  const metaText = JSON.stringify({ spec, documents: [`${spec}/plan.md`], title: 'M35', models: {}, maxRounds: 5, startedAt })
+  if (meta) writeFileSync(join(runDir, 'meta.json'), meta === 'broken' ? metaText.slice(0, 20) : metaText)
   reviews.forEach((text, index) => writeFileSync(join(runDir, `round-${index + 1}-review.md`), text))
+  for (const round of checked ?? []) writeFileSync(join(runDir, `round-${round}-documents.json`), '{}\n')
   return runDir
 }
 const blocked = (round, count) => ['CHANGES_REQUESTED', '', '## 阻塞问题', '', ...Array.from({ length: count }, (_, index) => `### R${round}-${index + 1}\n- 问题：x`)].join('\n')
@@ -1169,16 +1391,90 @@ test('review history: the runs since the last approval and the last --fresh, old
 })
 
 test('convergence: the total of rounds, a first round that does not improve, and a plan that keeps growing', () => {
-  const run = (rounds, firstRoundIssues, planBytes = 40_000) => ({ dir: 'r', startedAt: '', rounds, firstRoundIssues, approved: false, planBytes })
+  const run = (rounds, firstRoundIssues, planBytes = 40_000) => ({ dir: 'r', startedAt: '', rounds, firstRoundIssues, approved: false, planBytes, bytes: { [PLAN_PATH]: planBytes } })
+  const now = planBytes => ({ bytes: { [PLAN_PATH]: planBytes } })
   assert.equal(convergenceProblem([]), null)
-  assert.equal(convergenceProblem([run(5, 10)], { planBytes: 50_000 }), null, 'one run that grew by a quarter')
+  assert.equal(convergenceProblem([run(5, 10)], now(50_000)), null, 'one run that grew by a quarter')
   assert.match(convergenceProblem([run(5, 10), run(5, 6)]), /已经评审了 10 轮（2 次运行）仍未通过，达到累计上限 10 轮/u)
   assert.equal(convergenceProblem([run(5, 10), run(5, 6)], { maxTotalRounds: 0 }), null, '0 = no limit')
   assert.equal(convergenceProblem([run(5, 10), run(2, 6)]), null, 'the first round improved')
   assert.match(convergenceProblem([run(5, 7), run(2, 7)]), /连续两次运行的第 1 轮评审，阻塞问题没有减少（7 → 7）/u)
   assert.equal(convergenceProblem([run(5, 7), run(0, null)]), null, 'a run without a review says nothing')
-  assert.match(convergenceProblem([run(5, 10)], { planBytes: 64_000 }), /从 39 KB 增长到 63 KB（\+60%）/u)
+  assert.match(convergenceProblem([run(5, 10)], now(64_000)), /`specs\/35-foo\/plan\.md` 从 39 KB 增长到 63 KB（\+60%），超过 --max-growth 25%/u)
+  assert.equal(convergenceProblem([run(5, 10)], { ...now(64_000), maxGrowth: 0 }), null, '--max-growth 0 = no limit')
   assert.match(convergenceStop('x'), /^评审不收敛：x。没有交给兜底 agent[\s\S]*加 --fresh 重新评审/u)
+})
+
+// OPOC-DSH M67: a run killed in round 4 (an older version, 38556 bytes at the
+// start), then a run whose editor saved reviews 2-5 only after their --check
+// (47401 at the start, 56126 at the end). The history held both, but 3 + 5
+// rounds stayed under 10, the first round improved (11 → 8) and +46% stayed
+// under the old limit of +50%: the fallback was started on a plan that kept growing.
+test('the M67 case: a killed run and a run with missing --check records still stop the next fixer round', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'refine-m67-'))
+  try {
+    writeRun(dir, { startedAt: '2026-11-27T09:16:43.658Z', reviews: [blocked(1, 11), blocked(2, 6), blocked(3, 4)], checked: [1, 2, 3, 4], planBytes: 38_556 })
+    writeRun(dir, { startedAt: '2026-11-27T09:37:52.797Z', reviews: [blocked(1, 8), blocked(2, 4), blocked(3, 3), blocked(4, 2), blocked(5, 2)], checked: [1], planBytes: 47_401 })
+    const history = reviewHistory('specs/35-foo', dir)
+    assert.deepEqual(history.map(run => [run.rounds, run.firstRoundIssues, run.planBytes]), [[4, 11, 38_556], [5, 8, 47_401]], 'the killed run counts the round it got to')
+    assert.equal(convergenceProblem(history.slice(0, 1), { bytes: { [PLAN_PATH]: 47_401 } }), null, 'the second run may start')
+    assert.match(convergenceProblem(history, { bytes: { [PLAN_PATH]: 56_126 } }), /从 38 KB 增长到 55 KB（\+46%），超过 --max-growth 25%/u)
+
+    // A run without meta.json, or with a broken one, still counts with its
+    // baseline and its rounds, and does not empty the history.
+    writeRun(dir, { startedAt: '2026-11-27T08:00:00.000Z', reviews: [blocked(1, 9)], planBytes: 30_000, meta: false })
+    writeRun(dir, { startedAt: '2026-11-27T08:30:00.000Z', reviews: [blocked(1, 10)], checked: [1, 2], planBytes: 32_000, meta: 'broken' })
+    const robust = reviewHistory('specs/35-foo', dir)
+    assert.deepEqual(robust.map(run => [run.startedAt, run.rounds, run.firstRoundIssues, run.planBytes]), [
+      ['2026-11-27T08:00:00.000Z', 1, 9, 30_000], ['2026-11-27T08:30:00.000Z', 2, 10, 32_000],
+      ['2026-11-27T09:16:43.658Z', 4, 11, 38_556], ['2026-11-27T09:37:52.797Z', 5, 8, 47_401],
+    ])
+    assert.match(convergenceProblem(robust), /已经评审了 12 轮（4 次运行）/u)
+    // Another spec's directory without meta.json is not mistaken for this one.
+    writeRun(dir, { spec: 'specs/35-foo-bar', startedAt: '2026-11-27T08:45:00.000Z', reviews: [blocked(1, 1)], meta: false })
+    assert.equal(reviewHistory('specs/35-foo', dir).length, 4)
+    assert.deepEqual(runDirsSince('specs/35-foo', new Date(0), dir).map(path => basename(path)),
+      ['35-foo-2026-11-27T09-37-52-797Z', '35-foo-2026-11-27T09-16-43-658Z'], 'the runner\'s own lookup skips a broken meta.json')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a run that --check stopped is the user\'s: no fixer round, no other run', async () => {
+  const stalled = '`specs/35-foo/plan.md` 从 38 KB 增长到 50 KB（+33%），超过 --max-growth 25%（自上次通过或 --fresh 以来）'
+  const { deps, calls } = refineWorld({ runs: [runResult('unresolved', { convergence: stalled })] })
+  deps.convergence = () => null
+  const result = await refineSpec(refineOptions(), deps)
+  assert.equal(calls.runs, 1)
+  assert.equal(calls.claude.length, 0)
+  assert.equal(result.session, null)
+  assert.equal(result.result, 'unresolved')
+  assert.equal(result.convergence, stalled)
+  assert.equal(result.stopReason, convergenceStop(stalled))
+  assert.equal(EXIT_CODES[result.result], 3)
+})
+
+test('arguments: --max-growth reaches --start and the command to continue', () => {
+  assert.equal(parseArgs(['specs/35-foo']).maxGrowth, DEFAULT_MAX_GROWTH)
+  assert.equal(DEFAULT_MAX_GROWTH, 25)
+  assert.equal(parseArgs(['specs/35-foo', '--max-growth', '40']).maxGrowth, 40)
+  assert.equal(parseArgs(['specs/35-foo', '--max-growth', '0']).maxGrowth, 0)
+  assert.equal(parseArgs(['--start', 'specs/35-foo', '--max-growth', '10']).maxGrowth, 10)
+  assert.throws(() => parseArgs(['specs/35-foo', '--max-growth', 'abc']), /--max-growth 需要非负数/u)
+  assert.throws(() => parseArgs(['specs/35-foo', '--max-growth', '-5']), /--max-growth 需要非负数/u)
+  assert.equal(refineCommand(parseArgs(['specs/35-foo', '--max-growth', '40']), 'specs/35-foo'), 'refine-plan specs/35-foo --max-growth 40')
+  assert.equal(refineCommand(parseArgs(['specs/35-foo']), 'specs/35-foo'), 'refine-plan specs/35-foo')
+})
+
+test('the example command, editor and reviewer describe the --check stop and the continuation marker', () => {
+  const read = path => readFileSync(join(EXAMPLES, path), 'utf8')
+  const command = read('.opencode/commands/refine-plan.md')
+  assert.match(command, /--max-growth <percent>/u)
+  assert.match(command, /exits with code 3 \(`评审不收敛`\)[\s\S]*go to step 3 \(Finish\)/u)
+  assert.match(command, /review of the round it checked last was not saved/u)
+  assert.match(read('.opencode/agents/plan-reviewer.md'), /`\[延续 R<k>-<m>\]`[\s\S]*`### R3-1 \[延续 R2-1\]/u)
+  assert.match(read('.opencode/agents/plan-editor.md'), /\[延续 R2-3\]/u)
+  assert.match(unattendedNote(), /`--check` exits with code 3/u)
 })
 
 test('a review that does not converge is the user\'s: no fixer round, no other run', async () => {
