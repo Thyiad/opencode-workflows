@@ -3,11 +3,11 @@ description: Refine a draft plan.md through independent plan review until approv
 agent: plan-editor
 ---
 
-Usage: /refine-plan <milestone-directory> [max-rounds] [--also <file> ...]
+Usage: /refine-plan <milestone-directory> [max-rounds] [--also <file> ...] [--max-growth <percent>]
 
 The arguments are: `$ARGUMENTS`
 
-The first argument is one milestone directory, for example `specs/35-foo`; the plan to refine is its `plan.md`. The optional second argument is the maximum number of review rounds, the last one included (default 5). Any `--also <file>` arguments name more documents you may change.
+The first argument is one milestone directory, for example `specs/35-foo`; the plan to refine is its `plan.md`. The optional second argument is the maximum number of review rounds, the last one included (default 5). Any `--also <file>` arguments name more documents you may change. An optional `--max-growth <percent>` sets how much the documents in scope may grow during this run (default 25).
 
 Before anything else, verify that the milestone directory argument is present, that `<milestone-directory>/plan.md` and `specs/00-conventions.md` exist, and that `<milestone-directory>/STATUS` does NOT exist (an implemented milestone is not refined). Check this with your file tools (read, glob), not with shell commands. If not, stop and show the correct usage; do not guess another path.
 
@@ -23,13 +23,15 @@ Make this your first shell command; it is allowed. Run:
 
     refine-plan --start <milestone-directory> --max-rounds <max-rounds>
 
-followed by the `--also <file>` arguments, if any. It saves the original documents and prints the record directory (`记录目录`, called `<run>` below), the documents in scope and the check of the `## 验收命令` block. The documents it lists are the only files you may change. Run it exactly once, and do not create `<run>` or its files any other way. From here on, write only the documents in scope and the files in `<run>` the steps below name.
+followed by the `--also <file>` and `--max-growth <percent>` arguments, if any. It saves the original documents and prints the record directory (`记录目录`, called `<run>` below), the documents in scope and the check of the `## 验收命令` block. The documents it lists are the only files you may change. Run it exactly once, and do not create `<run>` or its files any other way. From here on, write only the documents in scope and the files in `<run>` the steps below name.
 
 # 2. Rounds
 
 For round `n` = 1, 2, … up to the maximum:
 
 1. Run `refine-plan --check <run>`. It records the version of the documents this review will see (an approval only counts for that version) and checks the `## 验收命令` block as it is now. Do not change any document between this step and saving the review.
+   - If it says the review of the round it checked last was not saved, it recorded nothing: save that review now (step 3 of that round) and run `--check` again.
+   - If it exits with code 3 (`评审不收敛`), the loop is over: the documents grew by more than the growth limit, or the same blocking issue came back two rounds in a row (see the reasons it prints). Do not change any document and do not invoke the reviewer again; go to step 3 (Finish). The user decides how to redesign that part.
 2. Invoke the `plan-reviewer` subagent. Its message must contain:
    - `# Plan review, round <n> of at most <max-rounds>`
    - the milestone directory and the list of documents in scope (review these; the editor may change only these)
@@ -37,10 +39,11 @@ For round `n` = 1, 2, … up to the maximum:
    - the complete output of the `--check` command, labelled as the milestone runner's own parse of the `## 验收命令` block
    - from round 2 on: the paths of every earlier `<run>/round-<k>-review.md` and `<run>/round-<k>-response.md`, oldest first, with "Read these before you start"
    - `Number your issues R<n>-1, R<n>-2, …, and follow the output format in your instructions exactly: the first line of your response is the verdict.`
+   - from round 2 on: `Mark a blocking issue that continues an earlier blocking issue with [延续 R<k>-<m>] right after its number, as your instructions say.`
    - in the last round: `This is the last round: whatever you list as blocking goes to the user unresolved.`
 
    Do not summarize the plan for the reviewer or argue for it; it reads the documents itself.
-3. Save the reviewer's complete response, verbatim and unedited, with the write tool to `<run>/round-<n>-review.md`.
+3. Save the reviewer's complete response, verbatim and unedited, with the write tool to `<run>/round-<n>-review.md`, before anything else: the next `--check` refuses to start a round while this file is missing.
 4. The verdict is the first line of that response:
    - `APPROVED`: go to step 3 (Finish).
    - `CHANGES_REQUESTED` in the last round: go to step 3 (Finish); the remaining issues go to the user.
@@ -59,6 +62,6 @@ When you stop after a failure, run step 3.2 anyway if at least one review was sa
 # 3. Finish
 
 1. If any round has a response file: for each document in scope, look at the changes with `git diff --no-index -- <run>/baseline/<document> <document>`, then do the report task of your instructions and save the report body with the write tool to `<run>/report-body.md`. Skip this when round 1 was approved.
-2. Run `refine-plan --finish <run>`. It checks the run (no file outside the documents in scope changed since `--start`, every round has its `--check` and a review with a verdict, the round limit held, nothing changed after the last review, the `## 验收命令` block still parses) and writes `<milestone-directory>/refine-report.md` with the result of that check, the rounds, your report body, every `需人工决定` item, the unresolved issues and the full diff. When the check finds problems it exits with code 1 and lists them: do not try to repair the records, report the problems.
+2. Run `refine-plan --finish <run>`. It checks the run (no file outside the documents in scope changed since `--start`, every round has its `--check` and a review with a verdict, the round limit held, nothing changed after the last review or after `--check` stopped the loop, the `## 验收命令` block still parses) and writes `<milestone-directory>/refine-report.md` with the result of that check, the rounds, the size of the documents at each round, your report body, every `需人工决定` item, the unresolved issues and the full diff. When the check finds problems it exits with code 1 and lists them: do not try to repair the records, report the problems.
 
 Do not commit. Your final response: the outcome the `--finish` command printed, any problems it listed, the report path, and the `需人工决定` items in one line each.

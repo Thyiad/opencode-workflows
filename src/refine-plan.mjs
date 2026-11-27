@@ -27,9 +27,14 @@
 //      fallback session and without another run: the plan's runs since its
 //      last approval (and since the last --fresh) reached --max-total-rounds,
 //      the first round of the latest run found no fewer blocking issues than
-//      the first round of the run before, or the plan grew by more than half.
+//      the first round of the run before, or a document in scope grew by more
+//      than --max-growth percent (default 25) since the oldest of those runs.
 //      Patching such a plan again only adds machinery; the user redesigns or
 //      splits it and reviews it again with --fresh.
+//      Within a run `--check` stops the loop the same way before every round
+//      from round 2 (exit code 3, stopped.json in the record directory): on the
+//      same growth limit, or when a blocking issue of the last round continues
+//      (`[延续 R<k>-<m>]`) a blocking issue of the round before.
 //   6. when the user is still needed, the session stops working on its own and
 //      sums up what is left to decide (unless --no-handover); then send an
 //      email (notify-mail.mjs settings, when present) that names the session,
@@ -71,16 +76,18 @@
 // report are the same however it was started:
 //   --start <milestone>   copy the documents in scope as the baseline into a new
 //                         record directory .plan-refine-logs/<milestone>-<time>/
-//   --check <record dir>  before each review: record the hashes of the documents
-//                         it will see, and parse the `## 验收命令` block the way
-//                         run-milestones.mjs does
+//   --check <record dir>  before each review: record the hashes and sizes of the
+//                         documents it will see, and parse the `## 验收命令` block
+//                         the way run-milestones.mjs does; refuse (exit 1) when
+//                         the review of the round it checked last was not saved,
+//                         and stop the loop (exit 3) when the review does not converge
 //   --finish <record dir> check the run (scope since --start, rounds, verdicts,
 //                         approval of the current documents) and write
 //                         <milestone>/refine-report.md from the records
 //
 // Exit code: 0 approved, 4 approved but 需人工决定 items wait for the user,
-// 3 finished with blocking issues left, 1 anything else. A batch exits with the
-// worst of its specs.
+// 3 finished with blocking issues left or a review that does not converge,
+// 1 anything else. A batch exits with the worst of its specs.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs'
@@ -108,9 +115,17 @@ export const EDITABLE = ['specs', 'docs', LOGS]
 const COMMAND = 'refine-plan'
 const REVIEWER = 'plan-reviewer'
 // Convergence: review rounds of one plan since its last approval (or --fresh)
-// before the user takes over, and how much the plan may grow meanwhile.
+// before the user takes over, and how many percent each document in scope may
+// grow meanwhile (--max-growth, 0 = no limit). The growth limit is checked over
+// that whole history, before a run, before the fallback and at every --check.
 export const DEFAULT_MAX_TOTAL_ROUNDS = 10
-export const GROWTH_LIMIT = 0.5
+export const DEFAULT_MAX_GROWTH = 25
+// A document counts as grown only by at least this much too: a short one (an
+// index, a note) may gain a few lines.
+export const MIN_GROWTH_BYTES = 1024
+// `--check` exits with this when it stopped the loop: the review does not converge.
+export const CHECK_STOPPED_EXIT = 3
+const STOP_FILE = 'stopped.json'
 
 const USAGE = `用法：refine-plan <规格目录> [选项]
       refine-plan --only <编号>[,<编号>|范围] [选项]     （批量，见下）
@@ -125,6 +140,7 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --from <编号> / --to <编号>   批量：评审本仓库 specs/ 里编号在这一段的规格（含两端）
   --max-rounds <n>              最多评审几轮（含最后一轮），默认 5
   --max-total-rounds <n>        同一份 plan 自上次通过（或上次 --fresh）以来累计最多评审几轮，默认 ${DEFAULT_MAX_TOTAL_ROUNDS}；0 = 不限
+  --max-growth <百分比>         范围内的每份文档自上次通过（或上次 --fresh）以来最多增长多少（还要至少多 1 KB 才算），默认 ${DEFAULT_MAX_GROWTH}；0 = 不限
   --fresh                       plan 已经重新设计或拆分：之前的评审记录不再计入「是否收敛」的判断
   --also <文件>[,<文件>]        另外允许修改的文档（相对 plan 所在仓库），可重复；默认只改 plan.md
   --agent-timeout-hours <n>     opencode 运行的超时，默认 6
@@ -149,12 +165,13 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
 整理出要你决定的问题，然后发邮件：写明会话标题、会话 ID、项目目录，在已配对的手机或电脑上打开
 同一个会话继续，处理好后按「处理好后继续」的命令重跑（会重新评审）。不需要终端一直开着。
 评审不收敛时（自上次通过以来累计评审达到 --max-total-rounds 轮、最近一次运行第 1 轮的阻塞问题不比上一次少、
-或 plan 比评审前增长一半以上），不再交给兜底会话、也不再评审，直接交给你：重新设计或拆分反复出问题的部分，
-再加 --fresh 重新评审。
+或范围内的某份文档增长超过 --max-growth），不再交给兜底会话、也不再评审，直接交给你：重新设计或拆分反复出问题的部分，
+再加 --fresh 重新评审。运行当中也一样：从第 2 轮起，每轮评审前 --check 都按同一个 --max-growth 检查，并且上一轮的
+阻塞问题延续（[延续 R<k>-<m>]）了再上一轮的阻塞问题时也停止评审，这次运行同样直接交给你。
 兜底会话：服务 --opencode-server（密码用 OPENCODE_PASSWORD）> OPENCODE_WORKFLOWS_SERVER > 桌面端登记的后台服务；
 模型 --fallback-model > OPENCODE_WORKFLOWS_FALLBACK_MODEL > .opencode/workflows.json 的 fallback.model >
 默认 gogogo/claude-opus-5-5。plan-editor、plan-reviewer 的模型不受影响。
-退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题，1 运行失败。
+退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题或评审不收敛，1 运行失败。
 
 批量（--only/--from/--to）：按编号顺序逐个评审，每个规格一次独立的
 opencode 会话和一个记录目录，全部共用一个 --max-rounds 和一份 --also；
@@ -163,12 +180,14 @@ opencode 会话和一个记录目录，全部共用一个 --max-rounds 和一份
 不能和 --start/--check/--finish 一起用。
 
 /refine-plan 命令自己调用的分步模式：
-  --start <里程碑目录>          保存评审前的原文，建立记录目录（可带 --also、--max-rounds）
-  --check <记录目录>            每轮评审前：记录文档版本，并检查「## 验收命令」能否被里程碑脚本解析
+  --start <里程碑目录>          保存评审前的原文，建立记录目录（可带 --also、--max-rounds、--max-growth）
+  --check <记录目录>            每轮评审前：记录文档版本和大小，并检查「## 验收命令」能否被里程碑脚本解析；
+                                上一轮的评审没有保存时报错（退出码 1，什么也不记录）；评审不收敛时停止评审
+                                （退出码 ${CHECK_STOPPED_EXIT}：某份文档增长超过 --max-growth，或同一个阻塞问题连续两轮出现）
   --finish <记录目录>           根据记录目录里的各轮记录生成 refine-report.md`
 
 export function parseArgs(argv) {
-  const options = { spec: null, maxRounds: 5, maxTotalRounds: DEFAULT_MAX_TOTAL_ROUNDS, fresh: false, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
+  const options = { spec: null, maxRounds: 5, maxTotalRounds: DEFAULT_MAX_TOTAL_ROUNDS, maxGrowth: DEFAULT_MAX_GROWTH, fresh: false, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
     fixRounds: 1, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackModel: null, opencodeServer: null, deprecated: [],
     handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
@@ -181,6 +200,7 @@ export function parseArgs(argv) {
     }
     if (arg === '--max-rounds') options.maxRounds = Number(value())
     else if (arg === '--max-total-rounds') options.maxTotalRounds = Number(value())
+    else if (arg === '--max-growth') options.maxGrowth = Number(value())
     else if (arg === '--fresh') options.fresh = true
     else if (arg === '--also') options.also.push(...value().split(',').map(item => item.trim()).filter(Boolean))
     else if (arg === '--only') options.only = value()
@@ -233,6 +253,7 @@ export function parseArgs(argv) {
   if (options.from !== null && options.to !== null && Number(options.from) > Number(options.to)) throw new Error('--from 不能大于 --to')
   if (!Number.isInteger(options.fixRounds) || options.fixRounds < 0) throw new Error('--fix-rounds 需要非负整数')
   if (!Number.isInteger(options.maxTotalRounds) || options.maxTotalRounds < 0) throw new Error('--max-total-rounds 需要非负整数')
+  if (!Number.isFinite(options.maxGrowth) || options.maxGrowth < 0) throw new Error('--max-growth 需要非负数（百分比）')
   for (const key of ['agentTimeoutHours', 'stallMinutes', 'stallCpuSeconds', 'fallbackTimeoutMinutes']) {
     if (!Number.isFinite(options[key]) || options[key] <= 0) throw new Error(`--${key.replace(/[A-Z]/gu, letter => `-${letter.toLowerCase()}`)} 需要正数`)
   }
@@ -321,6 +342,20 @@ export function blockingIssueIds(review, round) {
   return [...new Set(ids)]
 }
 
+// The earlier issues each blocking issue of this round continues, as the
+// reviewer marks them right after the issue's number: `### R3-1 [延续 R2-1] …`.
+//   Map { 'R3-1' => ['R2-1'] }
+export function continuedIssues(review, round) {
+  const chains = new Map()
+  for (const line of section(review, '阻塞问题').split('\n')) {
+    const heading = new RegExp(`^###\\s+[*_]*(R${round}-\\d+)(.*)$`, 'u').exec(line.trim())
+    const marker = heading && /^[*_\s:：]*[[【]延续[\s:：]*([^\]】]*)[\]】]/u.exec(heading[2])
+    const earlier = marker?.[1].match(/R\d+-\d+/gu) ?? []
+    if (earlier.length > 0) chains.set(heading[1], [...new Set([...(chains.get(heading[1]) ?? []), ...earlier])])
+  }
+  return chains
+}
+
 export function fileHash(file) {
   return existsSync(file) && statSync(file).isFile() ? createHash('sha1').update(readFileSync(file)).digest('hex') : 'missing'
 }
@@ -404,8 +439,33 @@ export function reviewedRecord(reportText) {
   return valid ? record : null
 }
 
+// The size of each document in scope, as `--check`, `--finish` and the review
+// history measure it (a missing document counts as 0).
+export function documentBytes(documents, cwd = root) {
+  return Object.fromEntries(documents.map(document => {
+    const file = join(cwd, document)
+    return [document, existsSync(file) && statSync(file).isFile() ? statSync(file).size : 0]
+  }))
+}
+
+const growthPercent = (from, to) => Math.round((to / from - 1) * 100)
+
+// The report's 文档规模 row: per document whose size changed, its size before
+// the run, at each round's --check and now, e.g.
+// "`specs/x/plan.md`：评审前 38556 → 第 1 轮 38556 → 第 2 轮 51370 → 现在 51370 字节（+33%）".
+export function sizeTrend({ baseline, rounds = [], current }) {
+  const lines = Object.keys(current).flatMap(document => {
+    const steps = [baseline[document] ?? 0, ...rounds.map(item => item.bytes[document] ?? 0), current[document]]
+    if (steps.every(size => size === steps[0])) return []
+    const from = baseline[document] ?? 0
+    const growth = from > 0 ? `（${current[document] >= from ? '+' : ''}${growthPercent(from, current[document])}%）` : ''
+    return [`\`${document}\`：${[`评审前 ${from}`, ...rounds.map(item => `第 ${item.round} 轮 ${item.bytes[document] ?? 0}`), `现在 ${current[document]}`].join(' → ')} 字节${growth}`]
+  })
+  return lines.length > 0 ? lines.join('<br>') : `未变（${Object.values(current).reduce((sum, size) => sum + size, 0)} 字节）`
+}
+
 export function renderReport({ title, date, reviewerModels, editorModel, runDir, outcome, rounds, body, unresolved, diff, durationMs,
-  problems = [], decisions = [], reviewed = null }) {
+  problems = [], decisions = [], reviewed = null, sizes = null }) {
   const stats = diffStat(diff)
   const lines = [
     `# ${title}：plan 自动评审与修改记录`,
@@ -419,6 +479,7 @@ export function renderReport({ title, date, reviewerModels, editorModel, runDir,
     `| 结论 | ${outcome} |`,
     `| 评审轮次 | ${rounds.length} |`,
     `| 改动的文档 | ${stats.size === 0 ? '无' : [...stats].map(([path, stat]) => `\`${path}\`（+${stat.added} / -${stat.removed}）`).join('<br>')} |`,
+    ...(sizes ? [`| 文档规模 | ${sizeTrend(sizes)} |`] : []),
     `| 耗时 | ${formatDuration(durationMs)} |`,
     '',
     '## 各轮评审',
@@ -467,13 +528,13 @@ export function baselineDiff({ runDir, documents, cwd = root }) {
 // Starts a run (`--start`): copies the documents in scope as the baseline,
 // keeps a snapshot of the working tree for the final check, and records in
 // meta.json what the report needs.
-export function startRun({ spec, documents, title, models, maxRounds, cwd = root, now = new Date() }) {
+export function startRun({ spec, documents, title, models, maxRounds, maxGrowth = DEFAULT_MAX_GROWTH, cwd = root, now = new Date() }) {
   const runDir = join(cwd, LOGS, `${basename(spec)}-${now.toISOString().replace(/[:.]/gu, '-')}`)
   for (const document of documents) {
     mkdirSync(dirname(join(runDir, 'baseline', document)), { recursive: true })
     copyFileSync(join(cwd, document), join(runDir, 'baseline', document))
   }
-  const meta = { spec, documents, title, models, maxRounds, startedAt: now.toISOString() }
+  const meta = { spec, documents, title, models, maxRounds, maxGrowth, startedAt: now.toISOString() }
   writeFileSync(join(runDir, 'meta.json'), `${JSON.stringify(meta, null, 2)}\n`)
   writeFileSync(join(runDir, 'worktree.json'), `${JSON.stringify(Object.fromEntries(worktreeSnapshot(cwd)), null, 2)}\n`)
   return runDir
@@ -486,13 +547,14 @@ export function readMeta(runDir) {
 }
 
 // The record directories `--start` made since `since`, newest first. Existing
-// directory names can be excluded to keep rapid retries in the same second separate.
+// directory names can be excluded to keep rapid retries in the same second
+// separate. A directory whose meta.json cannot be read is not one of them.
 export function runDirsSince(spec, since, cwd = root, excluded = new Set()) {
   const dir = join(cwd, LOGS)
   if (!existsSync(dir)) return []
   return readdirSync(dir)
     .filter(name => !excluded.has(name) && name.startsWith(`${basename(spec)}-`) && existsSync(join(dir, name, 'meta.json')))
-    .map(name => ({ dir: join(dir, name), meta: readMeta(join(dir, name)) }))
+    .flatMap(name => { try { return [{ dir: join(dir, name), meta: readMeta(join(dir, name)) }] } catch { return [] } })
     .filter(item => item.meta.spec === spec && new Date(item.meta.startedAt) >= since)
     .sort((left, right) => right.meta.startedAt.localeCompare(left.meta.startedAt))
     .map(item => item.dir)
@@ -502,19 +564,86 @@ export function documentHashes(documents, cwd = root) {
   return Object.fromEntries(documents.map(document => [document, fileHash(join(cwd, document))]))
 }
 
-// `--check <run>`, run right before each review: records the hashes of the
-// documents the coming review will see, so an approval is bound to them.
+// `--check <run>`, run right before each review: records the hashes and sizes
+// of the documents the coming review will see, so an approval is bound to
+// them. It records nothing and throws when the round it checked last has no
+// saved review. It stops the loop instead, before round 2 on, when the review
+// does not converge (stopReasons): stopped.json then holds the reasons and the
+// documents as they were, every later --check returns it again, and --finish
+// reports the run as one that needs the user.
+//   { round, check (null when stopped), stopped: null | { round, reasons, documents, bytes, stoppedAt } }
 export function checkRound(runDir, cwd = root) {
   const meta = readMeta(runDir)
-  const round = readRounds(runDir, cwd).length + 1
-  writeFileSync(join(runDir, `round-${round}-documents.json`), `${JSON.stringify(documentHashes(meta.documents, cwd), null, 2)}\n`)
-  return { round, check: acceptanceCheck(readFileSync(join(cwd, meta.spec, 'plan.md'), 'utf8')) }
+  const stopFile = join(runDir, STOP_FILE)
+  if (existsSync(stopFile)) {
+    const stopped = JSON.parse(readFileSync(stopFile, 'utf8'))
+    return { round: stopped.round, check: null, stopped }
+  }
+  const rounds = readRounds(runDir, cwd)
+  const round = rounds.length + 1
+  const documentsFile = join(runDir, `round-${round}-documents.json`)
+  if (existsSync(documentsFile)) {
+    throw new Error(`第 ${round} 轮已经执行过 --check，但这一轮的评审没有保存（${repoPath(runDir, cwd)}/round-${round}-review.md 不存在）。`
+      + '先用 write 工具把评审员的完整回复原样保存到这个文件，再执行 --check 开始下一轮。这次什么也没有记录。')
+  }
+  const bytes = documentBytes(meta.documents, cwd)
+  const record = { documents: documentHashes(meta.documents, cwd), bytes }
+  // The growth limit counts from the oldest run since the last approval (or
+  // --fresh), as between runs; this run's own baseline covers the rest.
+  const history = [...reviewHistory(meta.spec, cwd), { bytes: documentBytes(meta.documents, join(runDir, 'baseline')) }]
+  const reasons = stopReasons({ round, rounds, history, bytes, maxGrowth: meta.maxGrowth ?? DEFAULT_MAX_GROWTH })
+  if (reasons.length > 0) {
+    const stopped = { round, reasons, ...record, stoppedAt: new Date().toISOString() }
+    writeFileSync(stopFile, `${JSON.stringify(stopped, null, 2)}\n`)
+    return { round, check: null, stopped }
+  }
+  writeFileSync(documentsFile, `${JSON.stringify(record, null, 2)}\n`)
+  return { round, check: acceptanceCheck(readFileSync(join(cwd, meta.spec, 'plan.md'), 'utf8')), stopped: null }
 }
+
+// The blocking issues of the last review that continue a blocking issue of the
+// review right before it: the same problem blocked two rounds in a row.
+//   [{ issue: 'R3-1', continues: ['R2-1'] }]
+export function repeatedBlocking(rounds) {
+  const [previous, last] = rounds.slice(-2)
+  if (!previous || !last || last.round !== previous.round + 1) return []
+  const blocking = new Set(previous.issues)
+  return [...continuedIssues(last.text, last.round)]
+    .map(([issue, earlier]) => ({ issue, continues: earlier.filter(id => blocking.has(id)) }))
+    .filter(chain => chain.continues.length > 0)
+}
+
+// Why the loop must stop before `round` (from round 2 on), or []: a document
+// in scope (`bytes` now) grew past the limit over the history's baselines
+// (growthProblem, the same check as between runs), or the last review repeats
+// a blocking issue of the one before.
+export function stopReasons({ round, rounds, history, bytes, maxGrowth = DEFAULT_MAX_GROWTH }) {
+  if (round < 2) return []
+  const reasons = []
+  const grown = growthProblem(history, bytes, maxGrowth)
+  if (grown) reasons.push(`${grown}：plan 越改越长，应当简化或拆分，而不是继续补充`)
+  const repeated = repeatedBlocking(rounds)
+  if (repeated.length > 0) {
+    const last = rounds.at(-1).round
+    reasons.push(`同一个阻塞问题连续两轮出现：${repeated.map(chain => `第 ${last} 轮的 ${chain.issue} 延续第 ${last - 1} 轮的 ${chain.continues.join('、')}`).join('；')}。`
+      + '应当围绕一条简单规则重写这一部分，或者交给用户决定，不要再打补丁')
+  }
+  return reasons
+}
+
+export const checkStopText = (stopped, runDir) => [
+  `■ 评审不收敛，在第 ${stopped.round} 轮评审前停止：`,
+  ...stopped.reasons.map(reason => `  - ${reason}`),
+  `不要再修改范围内的文档，也不要再调用评审员：直接执行第 3 步（Finish），写好 report-body.md 后运行 refine-plan --finish ${runDir}，把这份 plan 交给用户决定。`,
+].join('\n')
 
 // The rounds, read back from round-<n>-review.md, round-<n>-response.md,
 // round-<n>-documents.json (from --check) and, in older runs, round-<n>-reviewer for model attribution.
+// meta.json only names the models here, so the review history can read the
+// rounds of a run that lost it; an unreadable documents.json counts as no --check.
 export function readRounds(runDir, cwd = root) {
-  const meta = readMeta(runDir)
+  let models = {}
+  try { models = readMeta(runDir).models ?? {} } catch { /* the reviewers are named by their agent then */ }
   const runRel = repoPath(runDir, cwd)
   return readdirSync(runDir)
     .map(name => /^round-(\d+)-review\.md$/u.exec(name)?.[1]).filter(Boolean).map(Number).sort((left, right) => left - right)
@@ -524,13 +653,18 @@ export function readRounds(runDir, cwd = root) {
       const reviewerFile = join(runDir, `round-${round}-reviewer`)
       const documentsFile = join(runDir, `round-${round}-documents.json`)
       const reviewer = existsSync(reviewerFile) ? readFileSync(reviewerFile, 'utf8').trim() : REVIEWER
+      // { documents: { path: hash }, bytes: { path: size } }; older runs kept only the hashes.
+      let checked = null
+      try { checked = existsSync(documentsFile) ? JSON.parse(readFileSync(documentsFile, 'utf8')) : null } catch { /* no usable --check */ }
+      const current = checked && typeof checked.documents === 'object' && checked.documents !== null
       return {
-        round, text, reviewer, model: meta.models?.[reviewer] ?? reviewer,
+        round, text, reviewer, model: models[reviewer] ?? reviewer,
         verdict: parseVerdict(text) ?? '无结论', issues: blockingIssueIds(text, round),
         reviewFile: `${runRel}/round-${round}-review.md`,
         responseFile: existsSync(response) ? `${runRel}/round-${round}-response.md` : null,
         responseText: existsSync(response) ? readFileSync(response, 'utf8') : '',
-        documents: existsSync(documentsFile) ? JSON.parse(readFileSync(documentsFile, 'utf8')) : null,
+        documents: current ? checked.documents : checked,
+        bytes: current && typeof checked.bytes === 'object' && checked.bytes !== null ? checked.bytes : null,
       }
     })
 }
@@ -557,7 +691,9 @@ export function markFresh(spec, cwd = root, now = new Date()) {
 
 // The runs of a spec that count for convergence, oldest first: those after the
 // last --fresh and after the last run whose review approved the plan.
-//   { dir, startedAt, rounds, firstRoundIssues (null without a review), approved, planBytes (of the baseline) }
+//   { dir, startedAt, rounds, firstRoundIssues (null without a review), approved,
+//     planBytes, bytes: { document: size } (of the baseline) }
+// Every record directory of the spec counts, however incomplete (historyRun).
 export function reviewHistory(spec, cwd = root) {
   let since = new Date(0)
   const file = resetFile(spec, cwd)
@@ -565,27 +701,59 @@ export function reviewHistory(spec, cwd = root) {
     const at = new Date(readFileSync(file, 'utf8').trim())
     if (!Number.isNaN(at.getTime())) since = at
   }
-  let dirs
-  try { dirs = runDirsSince(spec, since, cwd).reverse() } catch { return [] }
-  const runs = dirs.map(dir => {
-    let rounds = []
-    try { rounds = readRounds(dir, cwd) } catch { /* an unreadable run counts as one without reviews */ }
-    const baseline = join(dir, 'baseline', spec, 'plan.md')
-    return {
-      dir: repoPath(dir, cwd), startedAt: readMeta(dir).startedAt, rounds: rounds.length,
-      firstRoundIssues: rounds[0] ? (rounds[0].verdict === 'APPROVED' ? 0 : rounds[0].issues.length) : null,
-      approved: rounds.at(-1)?.verdict === 'APPROVED',
-      planBytes: existsSync(baseline) ? statSync(baseline).size : null,
-    }
-  })
+  const logs = join(cwd, LOGS)
+  if (!existsSync(logs)) return []
+  const runs = readdirSync(logs, { withFileTypes: true }).filter(entry => entry.isDirectory())
+    .map(entry => historyRun(join(logs, entry.name), spec, cwd))
+    .filter(run => run && new Date(run.startedAt) >= since)
+    .sort((left, right) => left.startedAt.localeCompare(right.startedAt))
   return runs.slice(runs.findLastIndex(run => run.approved) + 1)
 }
 
-const kilobytes = bytes => `${Math.round(bytes / 1024)} KB`
+// One record directory of `spec` as the history counts it, or null. A run that
+// was killed, lost its meta.json or has unreadable records still counts with
+// its baseline and every round it got to, reviewed or only checked.
+function historyRun(dir, spec, cwd) {
+  if (!basename(dir).startsWith(`${basename(spec)}-`)) return null
+  let meta = null
+  try { meta = readMeta(dir) } catch { /* the directory name and the baseline say the rest */ }
+  if (meta ? meta.spec !== spec : !existsSync(join(dir, 'baseline', spec, 'plan.md'))) return null
+  const stamp = /(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z$/u.exec(basename(dir))
+  const startedAt = meta?.startedAt ?? (stamp ? `${stamp[1]}T${stamp[2]}:${stamp[3]}:${stamp[4]}.${stamp[5]}Z` : '')
+  if (Number.isNaN(new Date(startedAt).getTime())) return null
+  let rounds = []
+  try { rounds = readRounds(dir, cwd) } catch { /* counted from the file names below */ }
+  const started = readdirSync(dir).map(name => /^round-(\d+)-(?:review\.md|documents\.json)$/u.exec(name)?.[1]).filter(Boolean).map(Number)
+  const bytes = documentBytes(Array.isArray(meta?.documents) ? meta.documents : [`${spec}/plan.md`], join(dir, 'baseline'))
+  return {
+    dir: repoPath(dir, cwd), startedAt, rounds: Math.max(0, ...started),
+    firstRoundIssues: rounds[0]?.round === 1 ? (rounds[0].verdict === 'APPROVED' ? 0 : rounds[0].issues.length) : null,
+    approved: rounds.at(-1)?.verdict === 'APPROVED',
+    planBytes: bytes[`${spec}/plan.md`] || null, bytes,
+  }
+}
 
-// Why the review of this plan does not converge, or null. `planBytes` is the
-// plan's current size.
-export function convergenceProblem(history, { maxTotalRounds = DEFAULT_MAX_TOTAL_ROUNDS, planBytes = null } = {}) {
+const kilobytes = bytes => `${Math.round(bytes / 1024)} KB`
+const sizeText = bytes => (bytes >= 10_240 ? kilobytes(bytes) : `${bytes} 字节`)
+
+// The documents in scope (`bytes`: their sizes now) that grew by more than
+// `maxGrowth` percent (and MIN_GROWTH_BYTES), each against the oldest baseline
+// of the history that has it, as one sentence; null when none did or without
+// a limit (0). The same check runs between runs (convergenceProblem) and
+// before every round (--check).
+export function growthProblem(history, bytes = {}, maxGrowth = DEFAULT_MAX_GROWTH) {
+  if (!(maxGrowth > 0)) return null
+  const grown = Object.entries(bytes).flatMap(([document, size]) => {
+    const start = history.find(run => run.bytes?.[document] > 0)?.bytes[document]
+    return start && size - start >= MIN_GROWTH_BYTES && size > start * (1 + maxGrowth / 100)
+      ? [`\`${document}\` 从 ${sizeText(start)} 增长到 ${sizeText(size)}（+${growthPercent(start, size)}%）`] : []
+  })
+  return grown.length > 0 ? `${grown.join('、')}，超过 --max-growth ${maxGrowth}%（自上次通过或 --fresh 以来）` : null
+}
+
+// Why the review of this plan does not converge, or null. `bytes` are the
+// current sizes of the documents in scope.
+export function convergenceProblem(history, { maxTotalRounds = DEFAULT_MAX_TOTAL_ROUNDS, maxGrowth = DEFAULT_MAX_GROWTH, bytes = {} } = {}) {
   if (history.length === 0) return null
   const total = history.reduce((sum, run) => sum + run.rounds, 0)
   if (maxTotalRounds > 0 && total >= maxTotalRounds) {
@@ -598,11 +766,7 @@ export function convergenceProblem(history, { maxTotalRounds = DEFAULT_MAX_TOTAL
       return `连续两次运行的第 1 轮评审，阻塞问题没有减少（${previous.firstRoundIssues} → ${last.firstRoundIssues}）`
     }
   }
-  const start = history.find(run => run.planBytes)?.planBytes
-  if (start && planBytes && planBytes > start * (1 + GROWTH_LIMIT)) {
-    return `plan 在这几次评审里从 ${kilobytes(start)} 增长到 ${kilobytes(planBytes)}（+${Math.round((planBytes / start - 1) * 100)}%）`
-  }
-  return null
+  return growthProblem(history, bytes, maxGrowth)
 }
 
 export const convergenceStop = problem =>
@@ -640,10 +804,17 @@ export function strayChanges(before, after, documents, spec) {
   return outsideScope(changed, [...documents, `${spec}/${REPORT_FILE}`])
 }
 
+// The stop `--check` recorded in this run (see checkRound), or null.
+export function readStop(runDir) {
+  const file = join(runDir, STOP_FILE)
+  return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null
+}
+
 // The final check shared by `--finish` and the unattended run: what the
 // records and the working tree must show for the result to be trusted.
 export function auditRun(runDir, { cwd = root, rounds = readRounds(runDir, cwd), now = worktreeSnapshot(cwd) } = {}) {
   const meta = readMeta(runDir)
+  const stopped = readStop(runDir)
   const problems = []
   const startFile = join(runDir, 'worktree.json')
   if (existsSync(startFile)) {
@@ -660,7 +831,14 @@ export function auditRun(runDir, { cwd = root, rounds = readRounds(runDir, cwd),
     if (!round.documents) problems.push(`第 ${round.round} 轮评审前没有执行 --check，不知道评审的是哪个版本`)
   })
   const last = rounds.at(-1)
-  if (last?.documents) {
+  if (stopped) {
+    // The edits after the last review are expected here: --check stopped
+    // before they were reviewed. Nothing may change after the stop.
+    const current = documentHashes(meta.documents, cwd)
+    const edited = meta.documents.filter(document => current[document] !== stopped.documents?.[document])
+    if (edited.length > 0) problems.push(`--check 在第 ${stopped.round} 轮评审前停止之后又改了文档：${edited.join('、')}`)
+    if (rounds.length >= stopped.round) problems.push(`--check 在第 ${stopped.round} 轮评审前停止之后又评审了`)
+  } else if (last?.documents) {
     const current = documentHashes(meta.documents, cwd)
     const edited = meta.documents.filter(document => current[document] !== last.documents[document])
     if (edited.length > 0) problems.push(`第 ${last.round} 轮评审之后又改了文档，当前内容没有经过评审：${edited.join('、')}`)
@@ -687,7 +865,8 @@ export function newerReportRun(runDir, meta, cwd = root) {
 // Writes <spec>/refine-report.md from the records (`--finish`): the final check,
 // the rounds, the body the editor wrote to report-body.md, every 需人工决定
 // item, the unresolved issues and the full diff. `approved` needs both the
-// reviewer's APPROVED and a clean final check.
+// reviewer's APPROVED and a clean final check. A run --check stopped is never
+// approved: `stalled` says why it does not converge.
 export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems = [], acceptDecisions = false } = {}) {
   const meta = readMeta(runDir)
   const rounds = readRounds(runDir, cwd)
@@ -696,8 +875,12 @@ export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems 
   const newer = newerReportRun(runDir, meta, cwd)
   if (newer) problems.push(`refine-report.md 已由更晚开始的运行（${newer}）生成，这次的记录已过期，没有覆盖报告`)
   const last = rounds.at(-1)
-  const reviewed = outcomeOf(rounds, meta.maxRounds)
-  const approved = last.verdict === 'APPROVED' && problems.length === 0
+  const stopped = readStop(runDir)
+  const stalled = stopped ? stopped.reasons.join('；') : null
+  const reviewed = stopped
+    ? `评审不收敛，在第 ${stopped.round} 轮评审前停止${last.responseFile ? `（第 ${last.round} 轮评审后的修改未经复核）` : ''}：${stalled}`
+    : outcomeOf(rounds, meta.maxRounds)
+  const approved = !stopped && last.verdict === 'APPROVED' && problems.length === 0
   const outcome = problems.length > 0 ? `运行检查未通过（评审记录：${reviewed}）` : reviewed
   const diff = baselineDiff({ runDir, documents: meta.documents, cwd })
   writeFileSync(join(runDir, 'changes.diff'), diff)
@@ -711,17 +894,22 @@ export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems 
   const suggestions = section(last.text, '非阻塞建议')
   if (last.verdict === 'APPROVED' && suggestions) body += `\n\n## 最后一轮的非阻塞建议（未处理）\n\n${suggestions}`
   const decisions = collectDecisions(rounds)
+  const sizes = {
+    baseline: documentBytes(meta.documents, join(runDir, 'baseline')),
+    rounds: rounds.filter(round => round.bytes).map(round => ({ round: round.round, bytes: round.bytes })),
+    current: documentBytes(meta.documents, cwd),
+  }
   const report = renderReport({
     title: meta.title, date: now.toLocaleString('zh-CN', { hour12: false }), reviewerModels: [...new Set(rounds.map(round => round.model))],
     editorModel: meta.models?.['plan-editor'] ?? 'plan-editor', runDir: repoPath(runDir, cwd), outcome, rounds, body, problems, decisions,
     unresolved: last.verdict !== 'CHANGES_REQUESTED' ? null : last.text.replace(/^.*\r?\n/u, ''),
-    diff, durationMs: now - new Date(meta.startedAt),
+    diff, durationMs: now - new Date(meta.startedAt), sizes,
     // The audit has checked that nothing changed after the approving review.
     reviewed: approved ? { documents: documentHashes(meta.documents, cwd), decisions: decisionCount(decisions), accepted: acceptDecisions } : null,
   })
   const reportFile = `${meta.spec}/${REPORT_FILE}`
   if (!newer) writeFileSync(join(cwd, reportFile), report)
-  return { approved, verdict: last.verdict, outcome, problems, decisions, reportFile, rounds }
+  return { approved, verdict: last.verdict, outcome, problems, decisions, reportFile, rounds, stalled, sizes }
 }
 
 // Appended to the expanded command. `opencode run` ends with the response, so
@@ -735,6 +923,7 @@ export function unattendedNote() {
     '',
     '- Do not start commands with `background: true`.',
     '- End your response only after `--finish` has run, or when you are stopping for good.',
+    `- When \`--check\` exits with code ${CHECK_STOPPED_EXIT} (评审不收敛), the loop is over: do not edit the documents and do not invoke the reviewer again; go straight to Finish, as it says.`,
     '- Afterwards the runner repeats the final check of `--finish` (only the documents in scope changed, every round has a `--check` and a saved review with a verdict, the round limit held, nothing changed after the last review) and regenerates the report from the records. Breaking a rule is reported as a failed run.',
     '- When you invoke the reviewer, tell it it is running unattended too.',
     '',
@@ -944,8 +1133,9 @@ export async function refineSpec(options, deps) {
   let convergence = null
   for (let kind = pendingKind(result, options.acceptDecisions); kind; kind = pendingKind(result, options.acceptDecisions)) {
     // Decisions wait for the user anyway; a failing or unresolved review that
-    // does not converge must not be patched and run again.
-    convergence = kind === 'decisions' ? null : deps.convergence?.() ?? null
+    // does not converge (in this run, as --check found, or over the runs) must
+    // not be patched and run again.
+    convergence = kind === 'decisions' ? null : result.convergence ?? deps.convergence?.() ?? null
     if (fallbackRounds.length >= options.fixRounds) {
       if (options.fixRounds > 0) stopReason = `兜底会话处理 ${fallbackRounds.length} 轮后仍然需要你处理。`
       break
@@ -1060,10 +1250,13 @@ function scopeLines(options, prepared) {
     ...documents.map(document => `  ${document}`),
     `opencode：/${COMMAND}，${editor}（${models[editor]}）调用 ${REVIEWER}（${models[REVIEWER]}）`,
     `最多 ${options.maxRounds} 轮评审`,
+    `文档增长上限：${growthLimitText(options.maxGrowth)}`,
     `验收命令：${check.text}`,
     '',
   ]
 }
+
+const growthLimitText = maxGrowth => (maxGrowth > 0 ? `每份文档自上次通过（或 --fresh）以来最多增长 ${maxGrowth}%（--max-growth）` : '不限（--max-growth 0）')
 
 // One unattended run of one plan: opencode does the work in its own session,
 // this script guards it, writes the report and returns a summary for the mail.
@@ -1078,7 +1271,8 @@ async function refineOnce(options, prepared) {
   const inRepo = path => displaySpec(repo, repoPath(path, repo))
   process.stdout.write(`运行日志：${inRepo(logFile)}\n\n`)
 
-  const args = [spec, String(options.maxRounds), ...prepared.also.flatMap(path => ['--also', path])].join(' ')
+  const args = [spec, String(options.maxRounds), ...prepared.also.flatMap(path => ['--also', path]),
+    ...(options.maxGrowth !== DEFAULT_MAX_GROWTH ? ['--max-growth', String(options.maxGrowth)] : [])].join(' ')
   const prompt = expandCommand(readFileSync(commandFile, 'utf8'), args).prompt + unattendedNote()
   const before = worktreeSnapshot(repo)
   const agentArgs = ['run', '--standalone', '--agent', editor, '--model', models[editor], '--title', `refine ${basename(spec)}`]
@@ -1099,8 +1293,9 @@ async function refineOnce(options, prepared) {
   if (runDirs.length === 0) problems.push('没有执行 --start，找不到这次的记录目录')
   if (runDirs.length > 1) problems.push(`执行了 ${runDirs.length} 次 --start，只看最新的记录目录`)
   const meta = runDirs[0] ? readMeta(runDirs[0]) : null
-  if (meta && (meta.maxRounds !== options.maxRounds || meta.documents.join('\n') !== documents.join('\n'))) {
-    problems.push('--start 用的轮次上限或文档范围和这次运行的不一致')
+  if (meta && (meta.maxRounds !== options.maxRounds || (meta.maxGrowth ?? DEFAULT_MAX_GROWTH) !== options.maxGrowth
+    || meta.documents.join('\n') !== documents.join('\n'))) {
+    problems.push('--start 用的轮次上限、增长上限或文档范围和这次运行的不一致')
   }
 
   let finished = null
@@ -1117,6 +1312,8 @@ async function refineOnce(options, prepared) {
     outcome: finished ? finished.outcome : '运行没有正常完成，没有评审记录',
     problems, reportFile: finished ? `${shown}/${REPORT_FILE}` : null, runDir: runDirs[0] ? inRepo(runDirs[0]) : null,
     logFile: inRepo(logFile), durationMs: Date.now() - started, rounds: finished?.rounds ?? [], decisions: finished?.decisions ?? [],
+    // --check stopped the loop: the review does not converge, refineSpec hands it to the user.
+    convergence: finished?.stalled ?? null,
     // For the fallback session, which works in the plan's repository.
     paths: { logFile, runDir: runDirs[0] ?? null, reportFile: finished ? join(repo, spec, REPORT_FILE) : null },
     diffCommand: repo === realpathSync.native(root) ? `git diff -- ${spec}` : `git -C ${relative(realpathSync.native(root), repo).split(sep).join('/')} diff -- ${spec}`,
@@ -1233,6 +1430,10 @@ async function main() {
       const runDir = realpathSync.native(resolve(options.check))
       result = checkRound(runDir, gitTop(runDir))
     } catch (error) { fail(error.message) }
+    if (result.stopped) {
+      process.stdout.write(`${checkStopText(result.stopped, options.check)}\n`)
+      process.exit(CHECK_STOPPED_EXIT)
+    }
     process.stdout.write(`第 ${result.round} 轮评审前的文档版本已记录。\n验收命令：${result.check.text}\n`)
     process.exit(result.check.ok ? 0 : 1)
   }
@@ -1277,12 +1478,13 @@ async function main() {
 
   if (options.start) {
     const { repo, spec, documents, title, models, check } = entries[0].prepared
-    const runDir = startRun({ spec, documents, title, models, maxRounds: options.maxRounds, cwd: repo })
+    const runDir = startRun({ spec, documents, title, models, maxRounds: options.maxRounds, maxGrowth: options.maxGrowth, cwd: repo })
     process.stdout.write([
       `记录目录：${repoPath(runDir, repo)}`,
       '范围内的文档：',
       ...documents.map(document => `  ${document}`),
       `最多 ${options.maxRounds} 轮评审`,
+      `文档增长上限：${growthLimitText(options.maxGrowth)}`,
       `验收命令：${check.text}`,
       '',
     ].join('\n'))
@@ -1382,6 +1584,7 @@ export function resultsRecord(results) {
 export function refineCommand(options, shown) {
   return ['refine-plan', shown, ...(options.maxRounds !== 5 ? ['--max-rounds', String(options.maxRounds)] : []),
     ...(options.maxTotalRounds !== DEFAULT_MAX_TOTAL_ROUNDS ? ['--max-total-rounds', String(options.maxTotalRounds)] : []),
+    ...(options.maxGrowth !== DEFAULT_MAX_GROWTH ? ['--max-growth', String(options.maxGrowth)] : []),
     ...options.also.flatMap(path => ['--also', path])].join(' ')
 }
 
@@ -1403,12 +1606,9 @@ function specDeps(options, prepared, fallback, run) {
   return {
     fallbackProblem: fallback.problem ?? null, label,
     refineOnce: () => refineOnce(options, prepared),
-    convergence: () => {
-      const plan = join(repo, spec, 'plan.md')
-      return convergenceProblem(reviewHistory(spec, repo), {
-        maxTotalRounds: options.maxTotalRounds, planBytes: existsSync(plan) ? statSync(plan).size : null,
-      })
-    },
+    convergence: () => convergenceProblem(reviewHistory(spec, repo), {
+      maxTotalRounds: options.maxTotalRounds, maxGrowth: options.maxGrowth, bytes: documentBytes(documents, repo),
+    }),
     notReviewed: outcome => ({
       repo, spec, shown, title, outcome, problems: [], reportFile: null, runDir: null, logFile: null, durationMs: 0, rounds: [], decisions: [],
       paths: { logFile: null, runDir: null, reportFile: null },
