@@ -1505,6 +1505,7 @@ test('convergence: the total of rounds, a first round that does not improve, and
   assert.match(convergenceProblem([run(5, 10)], now(64_000)), /`specs\/35-foo\/plan\.md` 从 39 KB 增长到 63 KB（\+60%），超过 --max-growth 25%/u)
   assert.equal(convergenceProblem([run(5, 10)], { ...now(64_000), maxGrowth: 0 }), null, '--max-growth 0 = no limit')
   assert.match(convergenceStop('x'), /^评审不收敛：x。没有交给兜底会话[\s\S]*加 --fresh 重新评审/u)
+  assert.match(convergenceStop('x'), /人工确认并提交定稿后.*refine-and-run --only <编号> --skip-refine/u)
 })
 
 // OPOC-DSH M67: a run killed in round 4 (an older version, 38556 bytes at the

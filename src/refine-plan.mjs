@@ -169,7 +169,8 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
 同一个会话继续，处理好后按「处理好后继续」的命令重跑（会重新评审）。不需要终端一直开着。
 评审不收敛时（自上次通过以来累计评审达到 --max-total-rounds 轮、最近一次运行第 1 轮的阻塞问题不比上一次少、
 或范围内的某份文档增长超过 --max-growth），不再交给兜底会话、也不再评审，直接交给你：重新设计或拆分反复出问题的部分，
-再加 --fresh 重新评审。运行当中也一样：从第 2 轮起，每轮评审前 --check 都按同一个 --max-growth 检查，并且上一轮的
+可加 --fresh 重新评审。人工定稿并提交后也可通过 refine-and-run --only <编号> --skip-refine 开工。
+运行当中也一样：从第 2 轮起，每轮评审前 --check 都按同一个 --max-growth 检查，并且上一轮的
 阻塞问题延续（[延续 R<k>-<m>]）了再上一轮的阻塞问题时也停止评审，这次运行同样直接交给你。
 plan.md 的大小（字节，同 wc -c）：超过提醒线（默认 ${DEFAULT_PLAN_SIZE.warnBytes}）时 --check 提示评审员点名最值得拆出或
 删掉的部分，不阻塞；超过上限（默认 ${DEFAULT_PLAN_SIZE.maxBytes}）时，--dry-run 和 --start 报错，每轮 --check 都会停止评审，
@@ -809,7 +810,7 @@ export function convergenceProblem(history, { maxTotalRounds = DEFAULT_MAX_TOTAL
 }
 
 export const convergenceStop = problem =>
-  `评审不收敛：${problem}。没有交给兜底会话，也不再评审：继续打补丁只会让 plan 更复杂。请重新设计或简化反复出问题的部分（或者拆分这份 plan），改完后加 --fresh 重新评审。`
+  `评审不收敛：${problem}。没有交给兜底会话，也不再评审：继续打补丁只会让 plan 更复杂。请重新设计或简化反复出问题的部分（或者拆分这份 plan），需要复审时加 --fresh 重新评审。人工确认并提交定稿后，也可以运行 refine-and-run --only <编号> --skip-refine 进入开发。`
 
 // The history as the fallback session reads it.
 export function historyLines(history = []) {
@@ -1077,7 +1078,7 @@ export function fixPrompt(context) {
     '  - the run failed for a transient or environmental reason (opencode crashed or timed out, a model was unavailable, the watchdog stopped a stall), or the editor broke a rule of the records (a missing `--check`, a review without a verdict, an edit after the last review), and nothing outside the documents in scope was changed;',
     '  - a 需人工决定 item is settled explicitly by a document the plan relies on (a requirement under `docs/requirements/`, `specs/00-conventions.md`, a decision the plan itself records), and you aligned the plan with it, citing the source in `actionsTaken`.',
     '- `give-up`: everything else, above all every real decision: what to build, trade-offs, product behavior, anything the plan records as the user\'s own decision. Never make such a decision yourself and never change a decision the plan records. Give up too when files outside the documents in scope were changed (name them, do not revert them) or when the same failure comes back. In `userActions` write one item per decision: the question, the options with their consequences, and your recommendation with the reason, so the user can answer from the email alone.',
-    '- Give up, do not rerun, when the review does not converge: the blocking issues left in this run are about the same part of the plan (the same section, mechanism or failure window) as blocking issues of an earlier run listed under "Earlier runs of this plan", or fixing them would add new persisted state or machinery for a rare failure window. Another round of patches makes the plan longer and gives the reviewer new corners to find. In `userActions` recommend redesigning or simplifying that part (for example: stop and let a human handle the rare case, accept the risk, change the component that causes it) or splitting the plan, and tell the user to review it again with `--fresh` afterwards.',
+    '- Give up, do not rerun, when the review does not converge: the blocking issues left in this run are about the same part of the plan (the same section, mechanism or failure window) as blocking issues of an earlier run listed under "Earlier runs of this plan", or fixing them would add new persisted state or machinery for a rare failure window. Another round of patches makes the plan longer and gives the reviewer new corners to find. In `userActions` recommend redesigning or simplifying that part (for example: stop and let a human handle the rare case, accept the risk, change the component that causes it) or splitting the plan, and explain the options after a human resolves the issues: review again with `--fresh`, or commit the agreed plan and start implementation with `refine-and-run --only <number> --skip-refine`.',
     '',
     `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, from the paired phone or the desktop. Then help them decide, write each decision into the documents in scope where it belongs (so later reviews and the implementer see it), and finally tell them to run \`${continueCommand}\`: it reviews the plan again. Once they have settled every 需人工决定 item, tell them to add \`--accept-decisions\`, or the reviewer may flag the same decisions again and stop the run.`,
     '',

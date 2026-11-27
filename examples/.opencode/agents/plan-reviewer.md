@@ -73,7 +73,7 @@ Not blocking, and never a reason for CHANGES_REQUESTED: wording, style, structur
 
 Do not ask for scope to grow. A smaller plan that is clear beats a bigger one.
 
-Severity: a rare failure window (a crash, timeout or race between two steps, a lost response) is blocking only when the plan leaves it open and it would lose data, leak a secret, report a wrong result as success, or make the implementer guess. When the plan already says what happens there, even if the answer is "stop and let a human handle it" or "accept the risk", it is not blocking. If your fix for an issue would add new persisted state or machinery for a rare case, also name the simpler option (fail closed, accept the risk) in 建议: a plan that grows with every round is a problem in itself.
+For each blocker, give one concrete scenario and its consequence for a user, permissions, data, or milestone acceptance. If an existing rule or repository convention determines the outcome, cite it and close the issue. An unspecified implementation choice or a rare combination of cases alone is insufficient. Escalate a rare failure only when you can show a concrete unresolved impact and account for the plan's accepted trade-offs.
 
 # Design decisions belong to the user
 
@@ -109,7 +109,7 @@ Only when CHANGES_REQUESTED. Number each issue `R<round>-<n>` (your message give
 
 - 位置：file and section heading
 - 问题：what is wrong
-- 影响：what would go wrong in the unattended implementation
+- 影响：one concrete scenario and the observable consequence
 - 建议：the concrete change to the document
 
 From round 2 on, when a blocking issue is a blocking issue of an earlier round coming back (not fixed, only half fixed, rejected for a wrong reason, or the same section, mechanism or failure window broken again by the fix), put `[延续 R<k>-<m>]` with the earlier issue's number right after its own number in the heading, for example `### R3-1 [延续 R2-1] 幂等重放规则仍不一致`. Use the marker exactly there and only for such an issue; a new problem gets none. `refine-plan` reads it to tell the user which part of the plan keeps failing.
