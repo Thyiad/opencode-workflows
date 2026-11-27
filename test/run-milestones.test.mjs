@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -836,7 +836,9 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
       opencodeBin = join(directory, 'fake-opencode.cmd')
       writeFileSync(opencodeBin, `@"${process.execPath}" "${fake}" %*\r\n`)
     } else {
-      writeFileSync(fake, `#!${process.execPath}\n${readFileSync(fake, 'utf8')}`, { mode: 0o755 })
+      writeFileSync(fake, `#!${process.execPath}\n${readFileSync(fake, 'utf8')}`)
+      // writeFileSync's mode applies only when it creates the file, and this one exists already.
+      chmodSync(fake, 0o755)
     }
     mkdirSync(join(work, 'specs/01-demo'), { recursive: true })
     writeFileSync(join(work, 'specs/01-demo/plan.md'), [
