@@ -68,7 +68,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
 
 它会做下面的手动步骤里能自动完成的部分：
 
-- 复制 `examples/.opencode/`：已存在的文件默认保留，`--force` 才覆盖；`opencode.jsonc` 已存在时只补上缺的 `agents` 项，不整体替换；
+- 复制 `examples/.opencode/`：已存在的文件默认保留，`--force` 才覆盖（`workflows.json` 是仓库自己的设置，`--force` 也不覆盖）；`opencode.jsonc` 已存在时只补上缺的 `agents` 项，不整体替换；
 - 在 `.gitignore` 里补上 `.milestone-logs/` 和 `.plan-refine-logs/`；
 - 在 `AGENTS.md` 里写入「里程碑自动推进」区块（内容来自 `examples/AGENTS.workflows.md`），用 `<!-- opencode-workflows:begin -->` 和 `<!-- opencode-workflows:end -->` 包起来：重复执行只替换标记之间的内容，区块外你自己写的内容不动；
 - 检查本机有没有 `~/.config/opencode/review-model`，没有就提醒。
