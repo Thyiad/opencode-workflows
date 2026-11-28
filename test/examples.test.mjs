@@ -44,3 +44,15 @@ test('the example settings are valid', () => {
   assert.equal(config.name, 'MYAPP')
   assert.deepEqual(Object.keys(config.requiredEnv), ['MYAPP_TEST_DATABASE_URL'])
 })
+
+test('the autopilot template: the command points at the AGENTS.md block, which keeps its stop conditions', () => {
+  const command = read('commands/auto-milestones.md')
+  assert.match(command, /里程碑自动推进/u)
+  assert.match(command, /opencode-workflows-init --apply --update-agents/u)
+  const block = readFileSync(join(examples, 'AGENTS.workflows.md'), 'utf8')
+  assert.match(block, /refine-and-run --only/u)
+  assert.match(block, /--skip-refine/u)
+  assert.match(block, /必须停下来问用户/u)
+  for (const stop of ['仓库外的团队', '设计文档里已经写明的决定', '线上服务器配置', '安全方面拿不准']) assert.ok(block.includes(stop), stop)
+  assert.match(block, /单独列出/u, 'every trade-off decided for the user is reported')
+})

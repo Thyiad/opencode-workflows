@@ -10,6 +10,7 @@
 | `refine-and-run` | 从初版 plan 到提交的代码：先用 `refine-plan` 评审选中的全部 plan 并提交，全部通过后再 `run-milestones-auto`；有 plan 需要你就不写代码 |
 | `run-gated-stages` | 按流水线文件分阶段跑 `run-milestones-auto`，阶段之间做安全评审和收尾检查 |
 | `opencode-workflows-mail` | 发一封测试邮件，确认邮件通知配好了 |
+| `opencode-workflows-init` | 让一个仓库接入这套流程：复制 `examples/.opencode`、补 `.gitignore`、在 `AGENTS.md` 里写「里程碑自动推进」区块；默认只预览，加 `--apply` 才写文件，不提交 |
 
 每个命令都有 `--help`；完整的行为说明在 `src/` 下各文件开头的注释里。
 
@@ -37,6 +38,26 @@ refine-plan --help
 这个包没有任何依赖，不需要 `npm install`。
 
 ## 让一个仓库接入
+
+**推荐：用 `opencode-workflows-init`。** 在目标仓库里执行：
+
+```bash
+opencode-workflows-init            # 只预览要做的改动，不写任何文件
+opencode-workflows-init --apply    # 确认后真正写入，不会提交
+```
+
+它会做下面的手动步骤里能自动完成的部分：
+
+- 复制 `examples/.opencode/`：已存在的文件默认保留，`--force` 才覆盖；`opencode.jsonc` 已存在时只补上缺的 `agents` 项，不整体替换；
+- 在 `.gitignore` 里补上 `.milestone-logs/` 和 `.plan-refine-logs/`；
+- 在 `AGENTS.md` 里写入「里程碑自动推进」区块（内容来自 `examples/AGENTS.workflows.md`），用 `<!-- opencode-workflows:begin -->` 和 `<!-- opencode-workflows:end -->` 包起来：重复执行只替换标记之间的内容，区块外你自己写的内容不动；
+- 检查本机有没有 `~/.config/opencode/review-model`，没有就提醒。
+
+之后改了包里的区块正文，在各仓库执行 `opencode-workflows-init --apply --update-agents` 就能同步，只改 `AGENTS.md`，不动别的文件。执行完请检查 `git diff` 后自己提交，再按仓库情况填写 `.opencode/workflows.json` 的 `requiredEnv`、`protectedDocs` 和 `machineNotes`。
+
+接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run`、评审不收敛时把卡住的点定成取舍并在汇报里逐条列出、完成后做下一个；遇到要等仓库外团队、要改已定的产品决定、要动线上服务器或密钥、安全上拿不准的情况会停下来问你。
+
+**手动步骤**（`init` 做的就是这些，想自己控制每一步时用）：
 
 1. **opencode 的命令和 agent**：把 [`examples/.opencode/`](examples/.opencode/) 整个复制到仓库根目录：
 
