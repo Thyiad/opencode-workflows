@@ -55,7 +55,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
 
 之后改了包里的区块正文，在各仓库执行 `opencode-workflows-init --apply --update-agents` 就能同步，只改 `AGENTS.md`，不动别的文件。执行完请检查 `git diff` 后自己提交，再按仓库情况填写 `.opencode/workflows.json` 的 `requiredEnv`、`protectedDocs` 和 `machineNotes`。
 
-接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run`、评审不收敛时把卡住的点定成取舍并在汇报里逐条列出、完成后做下一个；遇到要等仓库外团队、要改已定的产品决定、要动线上服务器或密钥、安全上拿不准的情况会停下来问你。
+接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run --autopilot`、评审不收敛时由兜底会话把卡住的点定成取舍（逐条记入 `refine-report.md`、邮件和最后的汇报）、完成后做下一个；遇到要等仓库外团队、要改已定的产品决定、要动线上服务器或密钥、安全上拿不准的情况会停下来问你。
 
 **手动步骤**（`init` 做的就是这些，想自己控制每一步时用）：
 
@@ -81,6 +81,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
    | `machineNotes` | 告诉无人值守的 Claude 的本机情况（已知的环境问题和处理办法） | 无 |
    | `pipelinesDir` | `run-gated-stages` 找流水线文件的目录 | `scripts/pipelines` |
    | `planSize` | `refine-plan` 对 `plan.md` 大小（字节，同 `wc -c`）的两条线：`warnBytes` 提醒线、`maxBytes` 上限，0 不限；见「refine-plan」 | `{ "warnBytes": 35000, "maxBytes": 50000 }` |
+   | `autopilot` | 只在带 `--autopilot` 时用：`stopFor`（兜底会话永远交给你的主题）、`externalMilestones`（要等别人先做完的里程碑，如 `M76`，自动模式在它们之前停下）；见「`--autopilot`」 | `{ "stopFor": [], "externalMilestones": [] }` |
 
 3. **规格目录**：`specs/00-conventions.md` 写所有规格共用的约定；每个规格一个目录 `specs/NN-<名字>/`，`NN` 至少两位、递增（`01`…`99`，之后 `100`…），里面是 `plan.md`。`plan.md` 的第一个 `# ` 标题是名称（`# M12：…`），必须有一节 `## 验收命令`，里面一个 ```` ```bash ```` 代码块，每行一条完整的命令。实现通过后 implementer 写入 `STATUS`（`APPROVED`），`run-milestones` 据此进入最终验收，全部通过才提交；STATUS 本身不代表最终验收成功。
 4. **`.gitignore`** 加上运行记录目录：
@@ -132,6 +133,8 @@ plan-editor 调用只读的 plan-reviewer 评审 plan，按意见修改，循环
 收尾检查（无人值守和交互两种入口都做）：改动只限范围内的文档、每轮评审前都用 `--check` 记录了文档版本、通过的正是当前内容、轮次没有超限、验收命令能解析。结果写进规格目录的 `refine-report.md`；过程记录在 `.plan-refine-logs/`。不提交。
 
 需要你处理时——运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题——先交给 Claude Code（`claude -p`）处理一轮（`--fix-rounds`，默认 1；0 不处理）。Claude 只能改范围内的文档：能从代码、约定和需求文档里找到答案的阻塞问题它直接改，然后**重新评审一遍**（新的 opencode 会话，从第 1 轮开始，所以评审员也会复核 Claude 的修改）；真正要你决定的事它不替你决定，只把每个问题整理成选项和推荐写进邮件。改了范围以外的文件就停下，不再评审。还需要你时发邮件，并在终端里用 Remote Control 打开那个 Claude 会话（打开时自动发第一条消息，请它简短交代要你决定的问题、选项和建议，不用往上翻调查过程）：电脑上直接接手，或在手机 Claude App → Code 里接手；处理好后按邮件里「处理好后继续」的命令重跑。批量时每个规格各自处理，汇总邮件里列出每个要接管的会话，终端里打开第一个。`--accept-decisions` 让「需人工决定」的问题不再拦住通过（你做完决定、写进 plan 后重跑时用），`--no-handover` 不打开会话。Claude 处理过时，`refine-report.md` 末尾多一节「无人值守 Claude 的处理」，并列出之前各次运行的记录目录。
+
+**`--autopilot`（默认关闭，无人值守地连续推进时用）。** 评审不收敛，或通过但有「需人工决定」的问题时，不再直接交给你，而是让 Claude 把卡住的点定成取舍：选保住 plan 目标和验收命令的最简方案，写进 plan，并且每一条必须以 `tradeoffs`（`point`、`choice`、`reason`）回传。refine-plan 把它们写进 `refine-report.md` 的「自动定的取舍」一节和邮件（批量时每个规格各列一份）；没有回传取舍的 `rerun` 不算解决，不再评审，交给你。取舍定下后、重新评审之前自动重置评审历史（等同 `--fresh`），旧记录不会再把它判成不收敛。仍然交给你的：会话选了 `give-up`、涉及设计文档或 plan 里已定的决定、安全上拿不准、命中 `.opencode/workflows.json` 的 `autopilot.stopFor` 里的主题；`autopilot.externalMilestones` 里的里程碑，`refine-and-run --autopilot` 在评审和写代码之前就停下并发邮件。`refine-and-run` 把 `--autopilot` 传给 refine-plan，「处理好后继续」的命令里也带着它；Claude 的处理轮数仍受 `--fix-rounds` 限制（默认 1），要让会话有机会再定一轮就加大它，例如 `--fix-rounds 2`。
 
 **评审不收敛时不再交给 Claude、不再重跑。**「跑满轮次 → Claude 补漏 → 从第 1 轮重新评审」可能一直循环下去：每次补漏都让 plan 更长，新的评审又在新加的机制里找到新问题。所以每次交给 Claude 之前、以及每次开始评审之前，refine-plan 先看这份 plan 的评审历史（`.plan-refine-logs/` 里它自上次评审通过、上次 `--fresh` 以来的记录目录）：
 
