@@ -153,6 +153,8 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --claude-timeout-minutes <n>  兜底 agent 一轮的时间上限（Kimi 也用这个），默认 60
   --no-handover                 需要你处理时，不把会话交给你（不启动 Remote Control / 不在终端里打开会话）
   --accept-decisions            评审通过但有「需人工决定」的问题时也算通过，不停下来
+  --autopilot                   默认关闭。评审不收敛或有「需人工决定」的问题时，让兜底 agent把卡住的点定成取舍（写进 plan，并记入报告和邮件）；
+                                命中 workflows.json 的 autopilot.stopFor、涉及已定设计决定或安全拿不准时仍然交给你
   --no-success-mail             全部通过时不发邮件（refine-and-run 用）
   --continue-command <命令>     邮件和兜底 agent 告诉你处理好后运行的命令（默认重跑本命令）
   --results-file <文件>         把每个规格的结果写成 JSON（refine-and-run 用）
@@ -173,6 +175,8 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
 plan.md 的大小（字节，同 wc -c）：超过提醒线（默认 ${DEFAULT_PLAN_SIZE.warnBytes}）时 --check 提示评审员点名最值得拆出或
 删掉的部分，不阻塞；超过上限（默认 ${DEFAULT_PLAN_SIZE.maxBytes}）时，--dry-run 和 --start 报错，每轮 --check 都会停止评审，
 先拆分或删减。两条线在 .opencode/workflows.json 的 planSize.warnBytes、planSize.maxBytes 里改，0 = 不限。
+--autopilot：会话自己定的每一条取舍（卡住的点、定下的选择、理由）都必须以 tradeoffs 回传，并写进 refine-report.md 和邮件的「自动定的取舍」一节；
+没有回传取舍就不算解决。.opencode/workflows.json 的 autopilot.stopFor 里的主题永远交给你。
 退出码：0 通过，4 通过但有问题要你决定，3 达到上限仍有阻塞问题或评审不收敛，1 运行失败。
 
 批量（--only/--from/--to）：按编号顺序逐个评审，每个规格一次独立的
@@ -193,7 +197,7 @@ opencode 会话和一个记录目录，全部共用一个 --max-rounds 和一份
 export function parseArgs(argv) {
   const options = { spec: null, maxRounds: DEFAULT_MAX_ROUNDS, maxTotalRounds: DEFAULT_MAX_TOTAL_ROUNDS, maxGrowth: DEFAULT_MAX_GROWTH, fresh: false, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
-    fixer: fixerId(), fixRounds: 1, claudeTimeoutMinutes: 60, handover: true, acceptDecisions: false, successMail: true, continueCommand: null, resultsFile: null }
+    fixer: fixerId(), fixRounds: 1, claudeTimeoutMinutes: 60, handover: true, acceptDecisions: false, autopilot: false, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => {
@@ -218,6 +222,7 @@ export function parseArgs(argv) {
     else if (arg === '--claude-timeout-minutes') options.claudeTimeoutMinutes = Number(value())
     else if (arg === '--no-handover') options.handover = false
     else if (arg === '--accept-decisions') options.acceptDecisions = true
+    else if (arg === '--autopilot') options.autopilot = true
     else if (arg === '--no-success-mail') options.successMail = false
     else if (arg === '--continue-command') options.continueCommand = value()
     else if (arg === '--results-file') options.resultsFile = resolve(value())
@@ -969,7 +974,7 @@ export const ICONS = { approved: '✅', decisions: '❓', unresolved: '⚠️', 
 
 export function mailFor({ title, spec, result, outcome, problems = [], reportFile = null, runDir = null, logFile, durationMs, rounds = [],
   decisions: decisionItems = [], diffCommand = `git diff -- ${spec}`, tag = '', claudeRounds = [], session = null, handedOver = false,
-  stopReason = null, continueCommand = null, repo = null, fixer = CLAUDE }) {
+  stopReason = null, continueCommand = null, repo = null, fixer = CLAUDE, tradeoffs = [] }) {
   const who = fixer.name
   const decisions = decisionCount(decisionItems)
   const userActions = claudeRounds.at(-1)?.decision?.userActions ?? []
@@ -991,6 +996,7 @@ export function mailFor({ title, spec, result, outcome, problems = [], reportFil
     else lines.push(`  看报告和下面 ${who} 的记录处理，再按「处理好后继续」的命令接着跑。`)
     lines.push('')
   }
+  if (tradeoffs.length) lines.push(...tradeoffLines(tradeoffs))
   if (stopReason) lines.push(`说明：${stopReason}`, '')
   if (claudeRounds.length) lines.push(pending ? `${who} 已经做了：` : `${who} 处理了什么：`, ...claudeRoundLines(claudeRounds), '')
   if (session) lines.push(...fixer.sessionLines({ session, handedOver, cwd: repo }), '')
@@ -1045,6 +1051,23 @@ function runSection(context) {
   ]
 }
 
+// Added to the prompt with --autopilot: the session may settle trade-offs
+// itself, but every one has to come back in `tradeoffs`.
+export function autopilotSection(context) {
+  const { stopFor = [] } = context
+  return [
+    '## Autopilot is on',
+    '',
+    'The user started this run with `--autopilot` and is not available. For this run the `give-up` rule about trade-offs changes: when blocking issues remain because the review does not converge, or a 需人工决定 item is a choice between acceptable options, you settle it yourself instead of giving up.',
+    '',
+    '- Settle it by choosing the simplest option that keeps the plan\'s stated goals and its acceptance commands, and write the choice into the documents in scope (plan.md, and the milestone\'s NOTES.md when it is in scope) as an explicit trade-off: what is accepted, what is left out, why. Do not add machinery for a rare failure window: accept the risk or cut the scope, and say so.',
+    '- Every trade-off you settle goes into `tradeoffs` of your answer as { point, choice, reason }. The wrapper copies them into refine-report.md and the mail under "自动定的取舍"; `next: rerun` without `tradeoffs` after a stuck point counts as not settled.',
+    '- Still `give-up`, never settle yourself: a decision that the plan, `specs/00-conventions.md` or a document the plan relies on already records (do not change it); anything about security, credentials, data loss or money that you are not sure of; a milestone that waits for someone else; files outside the documents in scope that were changed.',
+    ...(stopFor.length > 0 ? [`- Topics the user always keeps for themselves (\`autopilot.stopFor\`): ${stopFor.map(topic => `\`${topic}\``).join(', ')}. If a stuck point touches one of them, choose \`give-up\`.`] : []),
+    '',
+  ]
+}
+
 // The prompt of the first round. Later rounds resume the same session and get
 // followUpPrompt() instead.
 export function fixPrompt(context) {
@@ -1085,6 +1108,7 @@ export function fixPrompt(context) {
     '- Keep the `## 验收命令` section parseable: one ```bash block, one complete command per line.',
     '- Read big logs with grep/tail, not whole. Never copy secrets into files or into your answer.',
     '',
+    ...(context.autopilot ? autopilotSection(context) : []),
     ...(machineNotes.length > 0 ? ['## Known facts about this machine', '', ...machineNotes.map(note => `- ${note}`), ''] : []),
   ].join('\n')
 }
@@ -1102,6 +1126,26 @@ export function followUpPrompt(context) {
     'Same job, rules, machine facts and answer format as before. If this is the same problem and you cannot settle it for good, choose `give-up` and tell the user exactly what to do.',
     '',
   ].join('\n')
+}
+
+// Every trade-off the session settled under --autopilot, in round order.
+export const tradeoffsOf = rounds => rounds.flatMap(round => (round.decision?.tradeoffs ?? []).map(item => ({ ...item, round: round.number })))
+
+// The 自动定的取舍 section of the report and the mail: empty without trade-offs.
+export function tradeoffLines(tradeoffs) {
+  if (!tradeoffs?.length) return []
+  return [
+    '自动定的取舍（--autopilot：兜底 agent替你定的，请过目；不同意就改 plan 后重新评审）：',
+    ...tradeoffs.flatMap((item, index) => [`  ${index + 1}. 卡住的点：${item.point}`, `     定下的取舍：${item.choice}`, `     理由：${item.reason}`]),
+    '',
+  ]
+}
+
+// The same trade-offs as a section of refine-report.md.
+export function tradeoffReportSection(tradeoffs) {
+  if (!tradeoffs?.length) return ''
+  return ['', '## 自动定的取舍', '', '`--autopilot`：兜底 agent替你定了下面这些取舍，已经写进文档；请过目，不同意就改文档后重新评审。', '',
+    ...tradeoffs.flatMap((item, index) => [`${index + 1}. **卡住的点**：${item.point}`, `   - 定下的取舍：${item.choice}`, `   - 理由：${item.reason}`, `   - 第 ${item.round} 轮兜底 agent`]), ''].join('\n')
 }
 
 export function claudeRoundLines(rounds) {
@@ -1146,14 +1190,17 @@ export function claudeReportSection(rounds, earlierRuns, fixer = CLAUDE) {
 //   fixerName, takeoverWhere, idAfterFirstRound   optional, Claude's when absent
 export async function refineSpec(options, deps) {
   const stalledBefore = deps.convergence?.() ?? null
-  if (stalledBefore) {
+  if (stalledBefore && !options.autopilot) {
     deps.log(`\n■ ${convergenceStop(stalledBefore)}\n`)
     return {
       ...deps.notReviewed(`评审不收敛，没有再评审：${stalledBefore}`), result: 'unresolved',
-      claudeRounds: [], earlierRuns: [], stopReason: convergenceStop(stalledBefore), convergence: stalledBefore, session: null,
+      claudeRounds: [], earlierRuns: [], tradeoffs: [], stopReason: convergenceStop(stalledBefore), convergence: stalledBefore, session: null,
     }
   }
-  let result = await deps.refineOnce()
+  // --autopilot: the history already says the review stalls, so the session settles it before any new review.
+  let result = stalledBefore
+    ? { ...deps.notReviewed(`评审不收敛，没有再评审：${stalledBefore}`), result: 'unresolved', convergence: stalledBefore }
+    : await deps.refineOnce()
   const claudeRounds = []
   const earlierRuns = []
   let session = null
@@ -1170,7 +1217,7 @@ export async function refineSpec(options, deps) {
       break
     }
     if (deps.claudeProblem) { stopReason = `没有让 ${who} 处理：${deps.claudeProblem}`; break }
-    if (convergence) break
+    if (convergence && !options.autopilot) break
     session ??= { id: deps.uuid(), title: `${deps.label} plan 待处理`, started: false }
     const context = { ...deps.context(result), kind, round: claudeRounds.length + 1, maxRounds: options.fixRounds,
       ...(deps.takeoverWhere ? { takeoverWhere: deps.takeoverWhere } : {}) }
@@ -1189,7 +1236,12 @@ export async function refineSpec(options, deps) {
     const stray = deps.stray(before, deps.snapshot())
     if (stray.length) { stopReason = `${who} 改动了范围以外的文件：${stray.join('、')}，没有重新评审。`; break }
     if (answer.decision.next === 'give-up') break
+    if (options.autopilot && (convergence || kind === 'decisions') && !answer.decision.tradeoffs?.length) {
+      stopReason = '自动模式下兜底 agent没有回传取舍（tradeoffs），卡住的点不算解决，没有重新评审；请自己定这些点。'
+      break
+    }
     if (result.runDir) earlierRuns.push(result.runDir)
+    if (options.autopilot && convergence) deps.markFresh?.()
     deps.log(`\n→ ${who} 结论：rerun，重新评审……\n`)
     result = await deps.refineOnce()
   }
@@ -1200,6 +1252,7 @@ export async function refineSpec(options, deps) {
     ...result, result: kind ?? 'approved',
     outcome: kind === 'decisions' ? `${result.outcome}，${decisionCount(result.decisions)} 个问题需要你决定` : result.outcome,
     claudeRounds, earlierRuns, stopReason, convergence, session: session?.started ? session : null,
+    tradeoffs: tradeoffsOf(claudeRounds),
   }
 }
 
@@ -1362,6 +1415,9 @@ export function batchMail(results, tag, fixer = CLAUDE) {
         ...(result.claudeRounds?.length ? [`    ${fixer.name} 处理 ${result.claudeRounds.length} 轮：${result.claudeRounds.at(-1).decision?.rootCause ?? result.claudeRounds.at(-1).error}`] : []),
         ...(result.result !== 'approved' && result.claudeRounds?.at(-1)?.decision?.userActions.length
           ? result.claudeRounds.at(-1).decision.userActions.map(item => `    → ${item}`) : []),
+        ...(result.tradeoffs?.length
+          ? ['    自动定的取舍（--autopilot，请过目）：', ...result.tradeoffs.flatMap((item, index) => [`      ${index + 1}. ${item.point} → ${item.choice}（${item.reason}）`])]
+          : []),
         ...(result.session ? [`    接管：${fixer.resumeCommand(result.session)}（在 ${result.repo}）`] : []),
       ]),
       '',
@@ -1495,7 +1551,7 @@ async function main() {
     }
     const result = await refineSpec(options, specDeps(options, entry.prepared, claudeProblem, fixer))
     if (result.claudeRounds.length && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
-      appendFileSync(result.paths.reportFile, `\n${claudeReportSection(result.claudeRounds, result.earlierRuns, fixer)}`)
+      appendFileSync(result.paths.reportFile, `\n${claudeReportSection(result.claudeRounds, result.earlierRuns, fixer)}${tradeoffReportSection(result.tradeoffs)}`)
     }
     if (result.convergence && result.paths?.reportFile && existsSync(result.paths.reportFile)) {
       appendFileSync(result.paths.reportFile, `\n## 评审不收敛\n\n${result.stopReason}\n`)
@@ -1518,7 +1574,7 @@ async function main() {
     : mailFor({ title: single.title, spec: single.shown, result: single.result, outcome: single.outcome,
       problems: single.problems, reportFile: single.reportFile, runDir: single.runDir, logFile: single.logFile,
       durationMs: single.durationMs, rounds: single.rounds, decisions: single.decisions,
-      tag: `[${loadConfig(single.repo ?? root).name}]`, diffCommand: single.diffCommand, claudeRounds: single.claudeRounds,
+      tag: `[${loadConfig(single.repo ?? root).name}]`, diffCommand: single.diffCommand, claudeRounds: single.claudeRounds, tradeoffs: single.tradeoffs,
       session: single.result === 'approved' ? null : single.session, handedOver: takeover === single, stopReason: single.stopReason,
       continueCommand: single.continueCommand, repo: single.repo, fixer })
   process.stdout.write(`\n${mail.subject}\n\n${mail.text}\n`)
@@ -1562,8 +1618,9 @@ export function refineCommand(options, shown) {
 // The real side effects of refineSpec() for one prepared spec.
 function specDeps(options, prepared, claudeProblem, fixer) {
   const { repo, spec, shown, documents, title } = prepared
-  let machineNotes = []
-  try { machineNotes = loadConfig(repo).machineNotes } catch { /* a broken file must not hide the review */ }
+  let repoConfig = { name: basename(repo), machineNotes: [], requiredEnv: {}, autopilot: { stopFor: [], externalMilestones: [] } }
+  try { repoConfig = loadConfig(repo) } catch { /* a broken file must not hide the review */ }
+  const { machineNotes } = repoConfig
   const number = /^(\d+)-/u.exec(basename(spec))?.[1]
   const rerunCommand = refineCommand(options, shown)
   return {
@@ -1582,7 +1639,9 @@ function specDeps(options, prepared, claudeProblem, fixer) {
       title, spec, repo, documents, outcome: result.outcome, problems: result.problems,
       reportFile: result.paths?.reportFile ?? null, runDir: result.paths?.runDir ?? null, logFile: result.paths?.logFile ?? '(none)',
       continueCommand: options.continueCommand ?? rerunCommand, rerunCommand, machineNotes, history: reviewHistory(spec, repo),
+      autopilot: options.autopilot, stopFor: repoConfig.autopilot?.stopFor ?? [],
     }),
+    markFresh: () => markFresh(spec, repo),
     fixerName: fixer.name, takeoverWhere: fixer.takeoverWhere, idAfterFirstRound: fixer.id === 'kimi',
     runClaude: ({ prompt, sessionId, resume, name }) => fixer.run({
       prompt, sessionId, resume, name, cwd: repo, nexts: FIX_DECISIONS, onChild: trackRoot, timeoutMs: options.claudeTimeoutMinutes * 60_000,

@@ -69,6 +69,7 @@ export function answerSection(decisionFile, nexts) {
     '- `summary`: what you found and did (Simplified Chinese)',
     '- `actionsTaken`: array of strings, what you did, one sentence each (Simplified Chinese)',
     '- `userActions`: array of strings, what the user has to do, one sentence each (Simplified Chinese); `[]` when nothing',
+    '- `tradeoffs`: only when the task above says autopilot is on: array of { point, choice, reason } objects with non-empty strings (Simplified Chinese), one per stuck point you settled by choosing; `[]` when none',
     '',
     'Write the file last, after every other change, then reply with one short line.',
     '',

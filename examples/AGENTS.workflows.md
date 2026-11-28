@@ -4,8 +4,8 @@
 
 1. 读设计文档里的里程碑表，找出下一个没有 `STATUS` 的里程碑，核对它依赖的里程碑都已实现。
 2. 照已有 plan 的写法起草 `specs/NN-*/plan.md`：范围只含这一个里程碑，不顺手扩展；大小控制在 40 KB 以内（评审会让它增长约 20%，上限见 `.opencode/workflows.json` 的 `planSize`）。提交这份草稿，工作区里不留别的改动。
-3. 在后台运行 `refine-and-run --only <编号>`。它要跑很久：不要轮询，等完成通知。
-4. 评审不收敛，或审查在同一处反复退回时，可以把卡住的点定成取舍：写进 plan 和同目录的 `NOTES.md`，提交后用 `refine-and-run --only <编号> --skip-refine`（只差审查时加 `--review`）继续。每个替用户定的取舍都要记下来，最后的汇报里单独列出。
+3. 在后台运行 `refine-and-run --only <编号> --autopilot`。它要跑很久：不要轮询，等完成通知。`--autopilot` 让评审不收敛、或有「需人工决定」的问题时，由兜底会话把卡住的点定成取舍，写进 plan，并记入 `refine-report.md` 和邮件的「自动定的取舍」；没有回传取舍的不算解决。`.opencode/workflows.json` 的 `autopilot.stopFor` 里的主题、`autopilot.externalMilestones` 里的里程碑它不替用户定，会停下发邮件。
+4. 评审仍停下，或审查在同一处反复退回时，可以自己把卡住的点定成取舍：写进 plan 和同目录的 `NOTES.md`，提交后用 `refine-and-run --only <编号> --skip-refine`（只差审查时加 `--review`）继续。自动定的和自己定的每个取舍都要记下来，最后的汇报里单独列出。
 5. 里程碑提交并验收通过后，自动做下一个。
 
 必须停下来问用户、不自己决定的情况：
@@ -14,6 +14,7 @@
 - 要改设计文档里已经写明的决定或产品范围；
 - 要改线上服务器配置，或碰密钥和线上数据；
 - 安全方面拿不准的取舍；
+- 命中 `.opencode/workflows.json` 的 `autopilot.stopFor` 里的主题；
 - 实现和审查连续失败，兜底会话也没能修好。
 
 本机的环境问题（数据库地址写 `127.0.0.1` 而不是 `localhost` 等）写在 `.opencode/workflows.json` 的 `requiredEnv` 和 `machineNotes` 里，启动前先核对。

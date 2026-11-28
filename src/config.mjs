@@ -20,6 +20,10 @@
 //       "warnBytes": 35000,               // over it the reviewer names what to split out or cut (not blocking)
 //       "maxBytes": 50000                 // over it the plan is not reviewed: split or cut it first
 //     },
+//     "autopilot": {                      // only used with --autopilot (off by default)
+//       "stopFor": ["…"],                 // topics the fixer must hand to the user instead of settling
+//       "externalMilestones": ["M76"]     // milestones that wait for someone else: autopilot stops before them
+//     }
 //   }
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
@@ -67,9 +71,17 @@ export function loadConfig(repo) {
   }
   const sizes = { ...DEFAULT_PLAN_SIZE, ...(problems.some(problem => problem.startsWith('planSize')) ? {} : planSize) }
   if (sizes.warnBytes > 0 && sizes.maxBytes > 0 && sizes.warnBytes > sizes.maxBytes) problems.push('planSize.warnBytes 不能大于 planSize.maxBytes')
+  const autopilot = raw.autopilot ?? {}
+  if (autopilot === null || typeof autopilot !== 'object' || Array.isArray(autopilot)) problems.push('autopilot 必须是对象')
+  else {
+    for (const key of ['stopFor', 'externalMilestones']) if (autopilot[key] !== undefined && !STRING_LIST(autopilot[key])) problems.push(`autopilot.${key} 必须是字符串数组`)
+    const unknown = Object.keys(autopilot).filter(key => key !== 'stopFor' && key !== 'externalMilestones')
+    if (unknown.length) problems.push(`autopilot 只认 stopFor、externalMilestones（多出：${unknown.join('、')}）`)
+  }
   if (problems.length > 0) throw new Error(`${file} 有误：${problems.join('；')}`)
   return {
     file,
+    autopilot: { stopFor: autopilot.stopFor ?? [], externalMilestones: autopilot.externalMilestones ?? [] },
     name: raw.name ?? basename(repo),
     commitScope: raw.commitScope ?? null,
     requiredEnv: raw.requiredEnv ?? {},
