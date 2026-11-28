@@ -24,7 +24,7 @@ export const USAGE = `用法：opencode-workflows-init [--apply] [--force] [--up
 不带 --apply 时只列出要做的改动。不会提交。
 
   --apply          真正写文件
-  --force          examples/.opencode 里已存在的文件也覆盖（默认保留）
+  --force          examples/.opencode 里已存在的文件也覆盖（默认保留；workflows.json 是仓库自己的设置，永远不覆盖）
   --update-agents  只更新 AGENTS.md 区块，不动别的文件
   --dir <目录>     指定仓库（默认当前目录所在的 git 仓库）
   -h, --help       显示本说明
@@ -109,7 +109,8 @@ export function planInit(repo, options, home = homedir()) {
         if (merged.text === null) warnings.push(`${label} 不是纯 JSON，没有合并；请对照 examples/.opencode/opencode.jsonc 手动补上 reviewer、plan-reviewer 的 model`)
         else if (merged.text !== current) actions.push({ kind: 'write', path: target, label, text: merged.text, note: '补上缺的 agents 项' })
         else actions.push({ kind: 'skip', path: target, label, note: '已有，不变' })
-      } else if (options.force && current !== template) actions.push({ kind: 'write', path: target, label, text: template, note: '覆盖（--force）' })
+      } else if (rel === 'workflows.json') actions.push({ kind: 'skip', path: target, label, note: '仓库自己的设置，始终保留（--force 也不覆盖）' })
+      else if (options.force && current !== template) actions.push({ kind: 'write', path: target, label, text: template, note: '覆盖（--force）' })
       else actions.push({ kind: 'skip', path: target, label, note: '已存在，保留' })
     }
     const ignorePath = join(repo, '.gitignore')
@@ -157,7 +158,7 @@ async function main() {
   }
   const written = applyPlan(plan.actions)
   process.stdout.write(`\n已写入 ${written} 个文件，没有提交。请检查 git diff 后自己提交。\n`)
-  process.stdout.write('接着在 .opencode/workflows.json 里填这个仓库的 requiredEnv、protectedDocs 和 machineNotes，并按需调整各 agent 的模型和权限。\n')
+  process.stdout.write('接着在 opencode 里运行 /setup-workflows，让 AI 按这个仓库的实际情况填写 .opencode/workflows.json、调整 agent 权限和 AGENTS.md；也可以手动填写 requiredEnv、protectedDocs 和 machineNotes。\n')
 }
 
 if (isMain(import.meta.url)) {
