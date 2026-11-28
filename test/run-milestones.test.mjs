@@ -823,6 +823,11 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
     writeFileSync(fake, [
       "const fs = require('node:fs')",
       "if (process.argv[2] === '--version') { console.log('2.2.1'); process.exit(0) }",
+      "if (process.argv.slice(2).join(' ') === 'debug agents --standalone') {",
+      "  console.log(JSON.stringify([{ id: 'implementer', model: { providerID: 'fake', id: 'configured', variant: 'high' } }]))",
+      "  process.exit(0)",
+      "}",
+      "if (process.argv[process.argv.indexOf('--model') + 1] !== 'fake/configured#high') process.exit(2)",
       "let prompt = ''",
       "process.stdin.on('data', chunk => { prompt += chunk }).on('end', () => {",
       '  fs.appendFileSync(process.env.FAKE_OPENCODE_CALLS, `${prompt}\\n---\\n`)',
@@ -848,7 +853,7 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
     mkdirSync(join(work, '.opencode/commands'), { recursive: true })
     mkdirSync(join(work, '.opencode/agents'), { recursive: true })
     writeFileSync(join(work, '.opencode/commands/implement-plan.md'), '---\nagent: implementer\n---\n\nImplement $ARGUMENTS/plan.md\n')
-    writeFileSync(join(work, '.opencode/agents/implementer.md'), '---\nmodel: fake/model\n---\n\nImplement.\n')
+    writeFileSync(join(work, '.opencode/agents/implementer.md'), '---\nmode: primary\n---\n\nImplement.\n')
     writeFileSync(join(work, '.gitignore'), '.milestone-logs/\npass\n')
     git('add', '.')
     git('commit', '-q', '-m', 'init')
