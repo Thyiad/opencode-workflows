@@ -56,3 +56,14 @@ test('the autopilot template: the command points at the AGENTS.md block, which k
   for (const stop of ['仓库外的团队', '设计文档里已经写明的决定', '线上服务器配置', '安全方面拿不准']) assert.ok(block.includes(stop), stop)
   assert.match(block, /单独列出/u, 'every trade-off decided for the user is reported')
 })
+
+test('the setup template: adapts the repository files without touching the block, secrets or commits', () => {
+  const command = read('commands/setup-workflows.md')
+  assert.match(command, /opencode-workflows-init --apply/u)
+  for (const part of ['workflows.json', 'requiredEnv', 'protectedDocs', 'machineNotes', 'AGENTS.md']) assert.ok(command.includes(part), part)
+  assert.match(command, /OUTSIDE the `opencode-workflows` markers/u)
+  assert.match(command, /Never write a secret value/u)
+  assert.match(command, /Do not commit/u)
+  assert.match(command, /Do not change any `model` setting/u)
+  assert.match(command, /catch-all `deny` first/u)
+})

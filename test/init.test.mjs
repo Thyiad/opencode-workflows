@@ -98,8 +98,13 @@ test('apply: existing files are kept without --force and replaced with it; a sec
     assert.equal(readFileSync(join(repo, '.opencode', 'workflows.json'), 'utf8'), '{ "name": "MINE" }\n', 'an existing file is kept')
     assert.ok(readFileSync(join(repo, 'AGENTS.md'), 'utf8').startsWith('# Mine\n'))
     assert.equal(applyPlan(planInit(repo, options(), home).actions), 0, 'the second run changes nothing')
-    applyPlan(planInit(repo, options({ force: true }), home).actions)
-    assert.match(readFileSync(join(repo, '.opencode', 'workflows.json'), 'utf8'), /MYAPP/u, '--force restores the template')
+    const implementer = join(repo, '.opencode', 'agents', 'implementer.md')
+    writeFileSync(implementer, 'customized\n')
+    const forced = planInit(repo, options({ force: true }), home)
+    assert.ok(forced.actions.some(action => action.kind === 'skip' && action.label.replaceAll('\\', '/') === '.opencode/workflows.json'), 'workflows.json is never a write, even with --force')
+    applyPlan(forced.actions)
+    assert.equal(readFileSync(join(repo, '.opencode', 'workflows.json'), 'utf8'), '{ "name": "MINE" }\n', '--force never overwrites the repository settings')
+    assert.match(readFileSync(implementer, 'utf8'), /Implement an approved milestone plan/u, '--force restores the other template files')
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }
