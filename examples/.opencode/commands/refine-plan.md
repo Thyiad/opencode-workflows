@@ -7,7 +7,7 @@ Usage: /refine-plan <milestone-directory> [max-rounds] [--also <file> ...] [--ma
 
 The arguments are: `$ARGUMENTS`
 
-The first argument is one milestone directory, for example `specs/35-foo`; the plan to refine is its `plan.md`. The optional second argument is the maximum number of review rounds, the last one included (default 5). Any `--also <file>` arguments name more documents you may change. An optional `--max-growth <percent>` sets how much the documents in scope may grow during this run (default 25).
+The first argument is one milestone directory, for example `specs/35-foo`; the plan to refine is its `plan.md`. The optional second argument is the maximum number of review rounds, the last one included (default 3). Any `--also <file>` arguments name more documents you may change. An optional `--max-growth <percent>` sets how much the documents in scope may grow during this run (default 25).
 
 Before anything else, verify that the milestone directory argument is present, that `<milestone-directory>/plan.md` and `specs/00-conventions.md` exist, and that `<milestone-directory>/STATUS` does NOT exist (an implemented milestone is not refined). Check this with your file tools (read, glob), not with shell commands. If not, stop and show the correct usage; do not guess another path.
 
@@ -31,12 +31,12 @@ For round `n` = 1, 2, … up to the maximum:
 
 1. Run `refine-plan --check <run>`. It records the version of the documents this review will see (an approval only counts for that version) and checks the `## 验收命令` block as it is now. Do not change any document between this step and saving the review.
    - If it says the review of the round it checked last was not saved, it recorded nothing: save that review now (step 3 of that round) and run `--check` again.
-   - If it exits with code 3 (`评审不收敛`), the loop is over: the documents grew by more than the growth limit, or the same blocking issue came back two rounds in a row (see the reasons it prints). Do not change any document and do not invoke the reviewer again; go to step 3 (Finish). The user decides how to redesign that part.
+   - If it exits with code 3 (`评审不收敛`), go to step 3 (Finish), even before the first review. The command prints the stop reason: the plan exceeds its size limit, the documents grew past the growth limit, or the same blocking issue came back two rounds in a row. Do not change any document or invoke the reviewer again.
 2. Invoke the `plan-reviewer` subagent. Its message must contain:
    - `# Plan review, round <n> of at most <max-rounds>`
    - the milestone directory and the list of documents in scope (review these; the editor may change only these)
    - `Shared rules: specs/00-conventions.md`
-   - the complete output of the `--check` command, labelled as the milestone runner's own parse of the `## 验收命令` block
+   - the complete output of the `--check` command, labelled as the milestone runner's own parse of the `## 验收命令` block and its measurement of the plan size
    - from round 2 on: the paths of every earlier `<run>/round-<k>-review.md` and `<run>/round-<k>-response.md`, oldest first, with "Read these before you start"
    - `Number your issues R<n>-1, R<n>-2, …, and follow the output format in your instructions exactly: the first line of your response is the verdict.`
    - from round 2 on: `Mark a blocking issue that continues an earlier blocking issue with [延续 R<k>-<m>] right after its number, as your instructions say.`

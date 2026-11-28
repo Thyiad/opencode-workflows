@@ -13,6 +13,7 @@ import {
   reviewedRecord, section, startRun, worstResult, worktreeSnapshot,
   DEFAULT_MAX_TOTAL_ROUNDS, convergenceProblem, convergenceStop, historyLines, markFresh, reviewHistory,
   DEFAULT_MAX_GROWTH, MIN_GROWTH_BYTES, continuedIssues, growthProblem, repeatedBlocking, stopReasons, unattendedNote,
+  DEFAULT_MAX_ROUNDS, planSizeProblem, planSizeText,
 } from '../src/refine-plan.mjs'
 import { repoRootOf } from '../src/config.mjs'
 import { splitFrontmatter } from '../src/run-milestones.mjs'
@@ -522,7 +523,7 @@ test('--check measures the documents itself and stops a run whose documents keep
 test('the growth limit: one check for each document over the oldest baseline since the last approval, --max-growth (0 = no limit)', () => {
   const at = (size, other) => ({ bytes: { [PLAN_PATH]: size, ...(other ? { 'docs/A.md': other } : {}) } })
   const grow = (history, bytes, extra = {}) => stopReasons({ round: 2, rounds: [], history, bytes, ...extra })
-  assert.deepEqual(stopReasons({ round: 1, rounds: [], history: [at(4000)], bytes: { [PLAN_PATH]: 9000 } }), [], 'round 1 is never stopped')
+  assert.deepEqual(stopReasons({ round: 1, rounds: [], history: [at(4000)], bytes: { [PLAN_PATH]: 9000 } }), [], 'growth alone does not stop round 1')
   assert.deepEqual(grow([at(4000)], { [PLAN_PATH]: 5000 }), [])
   assert.match(grow([at(4000)], { [PLAN_PATH]: 5200 })[0], /^`specs\/35-foo\/plan\.md` 从 4000 字节 增长到 5200 字节（\+30%），超过 --max-growth 25%/u)
   assert.deepEqual(grow([at(4000)], { [PLAN_PATH]: 5200 }, { maxGrowth: 40 }), [])
@@ -743,7 +744,7 @@ test('end to end: opencode runs /refine-plan, the runner checks it and regenerat
   const runDir = logs.find(name => !name.endsWith('.log'))
   assert.equal(readFileSync(join(dir, '.plan-refine-logs', runDir, 'baseline/specs/35-foo/plan.md'), 'utf8'), PLAN)
   // The runner log holds the agent's output, here the steps it ran with the runner's round limit.
-  assert.match(readFileSync(join(dir, '.plan-refine-logs', logs.find(name => name.endsWith('.runner.log'))), 'utf8'), /最多 5 轮评审/u)
+  assert.match(readFileSync(join(dir, '.plan-refine-logs', logs.find(name => name.endsWith('.runner.log'))), 'utf8'), /最多 3 轮评审/u)
 }))
 
 test('end to end: the round limit is reported as unresolved (exit 3)', unix, () => withFakeRepo(async dir => {
@@ -979,8 +980,8 @@ test('arguments: Claude rounds, handover, decisions, mail and the continue comma
   assert.throws(() => parseArgs(['specs/35-foo', '--fix-rounds', '-1']), /需要一个值|非负整数/u)
   assert.throws(() => parseArgs(['specs/35-foo', '--fix-rounds', '1.5']), /非负整数/u)
   assert.equal(refineCommand(parseArgs(['specs/35-foo']), 'specs/35-foo'), 'refine-plan specs/35-foo')
-  assert.equal(refineCommand(parseArgs(['specs/35-foo', '--max-rounds', '3', '--also', 'docs/A.md']), 'specs/35-foo'),
-    'refine-plan specs/35-foo --max-rounds 3 --also docs/A.md')
+  assert.equal(refineCommand(parseArgs(['specs/35-foo', '--max-rounds', '5', '--also', 'docs/A.md']), 'specs/35-foo'),
+    'refine-plan specs/35-foo --max-rounds 5 --also docs/A.md')
 })
 
 test('what still needs the user: failures, unresolved issues, and decisions unless accepted', () => {
@@ -1474,4 +1475,117 @@ test('the Claude prompt lists the earlier runs and gives up on a review that doe
   assert.match(prompt, /Give up, do not rerun, when the review does not converge[\s\S]*`--fresh`/u)
   assert.match(followUpPrompt({ ...context, round: 2 }), /## Earlier runs of this plan/u)
   assert.doesNotMatch(fixPrompt({ ...context, history: [] }), /## Earlier runs of this plan/u)
+})
+
+// ---- the size of plan.md -------------------------------------------------------
+
+test('plan size: the default round limit is 3; over warnBytes the reviewer is told, over maxBytes the plan is not reviewed', () => {
+  const spec = 'specs/35-foo'
+  const limits = { warnBytes: 3000, maxBytes: 5000 }
+  const at = size => ({ [PLAN_PATH]: size })
+  assert.equal(DEFAULT_MAX_ROUNDS, 3)
+  assert.equal(parseArgs(['specs/35-foo']).maxRounds, 3)
+  assert.equal(refineCommand(parseArgs(['specs/35-foo', '--max-rounds', '3']), 'specs/35-foo'), 'refine-plan specs/35-foo')
+
+  assert.equal(planSizeProblem(spec, at(5000), limits), null, 'the limit itself is allowed')
+  assert.match(planSizeProblem(spec, at(5001), limits), /^`specs\/35-foo\/plan\.md` 有 5001 字节，超过上限 5000 字节[\s\S]*先拆分这份 plan 或删减/u)
+  assert.equal(planSizeProblem(spec, at(90_000), null), null, 'no limits given')
+  assert.equal(planSizeProblem(spec, at(90_000), { warnBytes: 0, maxBytes: 0 }), null, '0 = no limit')
+  assert.equal(planSizeText(spec, at(2000), limits), 'plan.md 大小：2000 字节（提醒线 3000，上限 5000）')
+  assert.match(planSizeText(spec, at(4000), limits), /^plan\.md 大小：4000 字节（提醒线 3000，上限 5000）。超过提醒线：评审员在「非阻塞建议」里点名/u)
+  assert.equal(planSizeText(spec, at(4000), { warnBytes: 0, maxBytes: 0 }), 'plan.md 大小：4000 字节（不限）')
+  assert.match(planSizeText(spec, at(40_000)), /提醒线 35000，上限 50000）。超过提醒线/u, 'the defaults')
+
+  // The absolute cap applies even before round 1; an older run without planSize has none.
+  assert.match(stopReasons({ round: 1, rounds: [], history: [], bytes: at(9000), spec, planSize: limits })[0], /超过上限 5000 字节/u)
+  assert.match(stopReasons({ round: 2, rounds: [], history: [], bytes: at(9000), spec, planSize: limits })[0], /超过上限 5000 字节/u)
+  assert.deepEqual(stopReasons({ round: 2, rounds: [], history: [], bytes: at(9000) }), [])
+  // Before a run: whatever the history says, even with none.
+  assert.match(convergenceProblem([], { bytes: at(9000), spec, planSize: limits }), /超过上限 5000 字节/u)
+  assert.equal(convergenceProblem([], { bytes: at(4000), spec, planSize: limits }), null)
+  assert.equal(convergenceProblem([], { bytes: at(90_000) }), null, 'no limits given')
+})
+
+test('plan size: --check prints the size for the reviewer and stops a plan that grew past planSize.maxBytes', () => {
+  const { dir } = startedRepo({ plan: BIG })
+  try {
+    const runDir = startRun({ spec: 'specs/35-foo', documents: [PLAN_PATH], title: 'M99：示例', models: MODELS,
+      maxRounds: 5, maxGrowth: 0, planSize: { warnBytes: 3000, maxBytes: 5000 }, cwd: dir, now: new Date('2026-10-05T03:00:00Z') })
+    assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'meta.json'), 'utf8')).planSize, { warnBytes: 3000, maxBytes: 5000 })
+    const first = checkCli(runDir)
+    assert.equal(first.status, 0, first.stdout + first.stderr)
+    assert.match(first.stdout, /plan\.md 大小：4000 字节（提醒线 3000，上限 5000）。超过提醒线/u)
+
+    writeFileSync(join(runDir, 'round-1-review.md'), 'CHANGES_REQUESTED\n\n## 阻塞问题\n\n### R1-1：缺一句\n')
+    writeFileSync(join(dir, PLAN_PATH), `${BIG}${'x'.repeat(1500)}`)
+    const stopped = checkCli(runDir)
+    assert.equal(stopped.status, 3, stopped.stdout + stopped.stderr)
+    assert.match(stopped.stdout, /评审不收敛，在第 2 轮评审前停止[\s\S]*有 5500 字节，超过上限 5000 字节/u)
+    assert.ok(existsSync(join(runDir, 'stopped.json')))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('plan size: preview, start and the first check enforce the same byte limit', () => {
+  const dir = fakeRepo()
+  // Only `opencode debug agents --standalone`, which --start needs for the models.
+  const agents = JSON.stringify([{ id: 'plan-editor', model: { providerID: 'e', id: 'm' } }, { id: 'plan-reviewer', model: { providerID: 'r', id: 'm' } }])
+  writeFileSync(join(dir, 'agents.mjs'), `process.stdout.write(${JSON.stringify(agents)})\n`)
+  const bin = process.platform === 'win32' ? join(dir, 'agents-opencode.cmd') : join(dir, 'agents-opencode')
+  writeFileSync(bin, process.platform === 'win32' ? `@"${process.execPath}" "%~dp0agents.mjs"\r\n` : `#!/bin/sh\nexec "${process.execPath}" "$(dirname "$0")/agents.mjs"\n`)
+  chmodSync(bin, 0o755)
+  const cli = (...args) => spawnSync(process.execPath, [REFINE_PLAN, ...args], { cwd: dir, encoding: 'utf8', env: { ...process.env, OPENCODE_BIN: bin } })
+  try {
+    writeFileSync(join(dir, '.opencode/workflows.json'), JSON.stringify({ planSize: { warnBytes: 5, maxBytes: 10 } }))
+    const refused = cli('--start', 'specs/35-foo')
+    assert.equal(refused.status, 1, refused.stdout + refused.stderr)
+    assert.match(refused.stderr, new RegExp(`没有开始评审：\`specs/35-foo/plan\\.md\` 有 ${PLAN_BYTES} 字节，超过上限 10 字节`, 'u'))
+    assert.equal(existsSync(join(dir, '.plan-refine-logs')), false)
+
+    const preview = cli('--dry-run', 'specs/35-foo')
+    assert.equal(preview.status, 1, preview.stdout + preview.stderr)
+    assert.match(preview.stdout, /超过上限 10 字节/u)
+    assert.doesNotMatch(preview.stdout, /不影响结论/u)
+    assert.equal(existsSync(join(dir, '.plan-refine-logs')), false)
+
+    const limits = { warnBytes: 5, maxBytes: PLAN_BYTES }
+    writeFileSync(join(dir, '.opencode/workflows.json'), JSON.stringify({ planSize: limits }))
+    mkdirSync(join(dir, 'specs/36-bar'))
+    writeFileSync(join(dir, 'specs/36-bar/plan.md'), PLAN + 'x')
+    const batch = cli('--only', '35,36', '--dry-run')
+    assert.equal(batch.status, 1, batch.stdout + batch.stderr)
+    assert.match(batch.stdout, /规格：M99：示例（specs\/35-foo）/u)
+    assert.match(batch.stdout, /specs\/36-bar\/plan\.md[^\n]*超过上限/u)
+    const allowed = cli('--dry-run', 'specs/35-foo')
+    assert.equal(allowed.status, 0, allowed.stdout + allowed.stderr)
+    assert.match(allowed.stdout, /超过提醒线/u)
+    assert.equal(existsSync(join(dir, '.plan-refine-logs')), false)
+
+    const started = cli('--start', 'specs/35-foo')
+    assert.equal(started.status, 0, started.stdout + started.stderr)
+    assert.match(started.stdout, /最多 3 轮评审/u)
+    assert.match(started.stdout, /超过提醒线/u)
+    const logs = join(dir, '.plan-refine-logs')
+    const runDir = join(logs, readdirSync(logs).find(name => name.startsWith('35-foo-')))
+    assert.deepEqual(JSON.parse(readFileSync(join(runDir, 'meta.json'), 'utf8')).planSize, limits)
+    writeFileSync(join(dir, PLAN_PATH), PLAN + 'x')
+    const checked = cli('--check', runDir)
+    assert.equal(checked.status, 3, checked.stdout + checked.stderr)
+    assert.match(checked.stdout, /第 1 轮评审前停止[\s\S]*超过上限/u)
+    assert.equal(existsSync(join(runDir, 'round-1-documents.json')), false)
+    const finished = cli('--finish', runDir)
+    assert.equal(finished.status, 0, finished.stdout + finished.stderr)
+    const report = readFileSync(join(dir, 'specs/35-foo/refine-report.md'), 'utf8')
+    assert.match(report, /第 1 轮评审前停止/u)
+    assert.match(report, /\| 评审轮次 \| 0 \|/u)
+    assert.doesNotMatch(report, /即通过|运行检查未通过/u)
+
+    writeFileSync(join(dir, '.opencode/workflows.json'), JSON.stringify({ planSize: { warnBytes: 5, maxBytes: 0 } }))
+    const uncapped = cli('--start', 'specs/35-foo')
+    assert.equal(uncapped.status, 0, uncapped.stdout + uncapped.stderr)
+    assert.match(uncapped.stdout, /（提醒线 5）。超过提醒线/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

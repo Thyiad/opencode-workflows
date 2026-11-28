@@ -67,6 +67,8 @@ Only these are blocking:
 - **Unusable acceptance commands** (the `## 验收命令` block): a command, script, package filter or file that does not exist and that the plan does not ask to create; a command that can never pass (for example a lint the repository has never passed); a command that does not terminate on its own (watch mode, dev server); a command that needs something unavailable unattended. Your message includes the milestone runner's own parse of this block; a parse error there is blocking.
 - **Scope problems**: work that clearly belongs to another milestone, a "不做" (non-goal) that contradicts a goal, or a plan too large or vague to finish in one unattended run.
 
+Plan size: the milestone runner's check output in your message gives the size of `plan.md` and its limits. When it says the plan is over the warning line, say so under 非阻塞建议 and name the parts most worth splitting out or cutting; that alone never makes the verdict CHANGES_REQUESTED. A plan over the upper limit is not sent for review. Never answer a size problem by asking for more rules.
+
 Not blocking, and never a reason for CHANGES_REQUESTED: wording, style, structure or ordering preferences; extra features or extra hardening the plan did not ask for; another design that would also work; more examples or explanation where the plan is already unambiguous.
 
 Do not ask for scope to grow. A smaller plan that is clear beats a bigger one.
