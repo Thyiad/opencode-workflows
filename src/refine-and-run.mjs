@@ -63,7 +63,9 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
   --skip-refine                 不评审，直接实现（plan 已经评审过）
   --dry-run                     只列出每个里程碑要做什么
   -h, --help                    显示本说明
-只给 refine-plan：--max-rounds、--max-total-rounds、--max-growth、--also、--accept-decisions、--fresh（只对这一次生效，接着跑的命令里不带）
+只给 refine-plan：--max-rounds、--max-total-rounds、--max-growth、--also、--accept-decisions、--autopilot、--fresh（只对这一次生效，接着跑的命令里不带）
+--autopilot（默认关闭）：评审不收敛或有「需人工决定」的问题时，让兜底会话把卡住的点定成取舍，写进 plan，并记入 refine-report.md 和邮件的「自动定的取舍」；
+  .opencode/workflows.json 的 autopilot.stopFor 里的主题、autopilot.externalMilestones 里的里程碑仍然交给你。继续命令里会带着它。
 两边都给：--fix-rounds、--fallback-timeout-minutes（旧名 --claude-timeout-minutes）、--fallback-model、
           --opencode-server、--notify-config、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
@@ -74,7 +76,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 `
 
 // Option → whether it takes a value.
-const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--fresh', false]])
+const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--autopilot', false], ['--fresh', false]])
 // Given once: the printed command to continue must not start the convergence count anew again.
 const ONCE = new Set(['--fresh'])
 const SHARED = new Map([
@@ -89,7 +91,7 @@ const AUTO_VALUE = new Set(['--command-timeout-minutes'])
 
 export function parseArgs(argv, cwd = process.cwd()) {
   const options = { spec: null, only: null, from: null, to: null, skipRefine: false, dryRun: false, help: false,
-    acceptDecisions: false, notifyConfig: DEFAULT_CONFIG_FILE, refineArgs: [], autoArgs: [], passArgs: [], deprecated: [] }
+    acceptDecisions: false, autopilot: false, notifyConfig: DEFAULT_CONFIG_FILE, refineArgs: [], autoArgs: [], passArgs: [], deprecated: [] }
   for (let index = 0; index < argv.length; index += 1) {
     let arg = argv[index]
     const value = () => {
@@ -111,6 +113,7 @@ export function parseArgs(argv, cwd = process.cwd()) {
       const pair = (REFINE_ONLY.get(arg) ?? SHARED.get(arg)) ? [arg, value()] : [arg]
       if (arg === '--notify-config') { options.notifyConfig = resolve(cwd, pair[1]); pair[1] = options.notifyConfig }
       if (arg === '--accept-decisions') options.acceptDecisions = true
+      if (arg === '--autopilot') options.autopilot = true
       options.refineArgs.push(...pair)
       if (SHARED.has(arg)) options.autoArgs.push(...pair)
       if (!ONCE.has(arg)) options.passArgs.push(...pair)
@@ -190,6 +193,15 @@ export function stepsOf(state, options) {
 // refine-plan results record's { path: hash }, `current(path)` today's hash.
 export const unchangedSince = (hashes, current) => Object.entries(hashes).every(([path, hash]) => current(path) === hash)
 
+// Whether a milestone is one that autopilot.externalMilestones names (it waits
+// for someone else). An entry is "M76", "76" or the directory name, any case.
+export function isExternal(milestone, external = []) {
+  const number = Number(milestone.number)
+  const names = [String(milestone.number), Number.isFinite(number) ? `M${number}` : null, milestone.name, milestone.rel, milestone.rel ? basename(milestone.rel) : null]
+    .filter(Boolean).map(item => String(item).toLowerCase())
+  return external.some(entry => names.includes(String(entry).trim().toLowerCase()))
+}
+
 // The loop. Every side effect goes through `deps`, so the tests drive it with fakes:
 //   scope()                         the selected milestones
 //   state(milestone)                { status: 'done' | 'approved-uncommitted' | 'pending', statusFile, refined }
@@ -223,6 +235,17 @@ export async function refineAndRun(options, deps) {
   }
   const steps = scope.map(milestone => ({ milestone, step: stepsOf(deps.state(milestone), options) }))
   for (const { milestone, step } of steps) if (step === 'skip') deps.log(`✓ ${milestone.rel} 已实现，跳过。\n`)
+
+  // --autopilot never goes past a milestone that waits for someone else
+  // (workflows.json autopilot.externalMilestones): nothing is reviewed or written.
+  if (options.autopilot) {
+    const external = deps.externalMilestones?.() ?? []
+    const waiting = steps.filter(item => item.step !== 'skip' && isExternal(item.milestone, external)).map(item => item.milestone)
+    if (waiting.length > 0) {
+      return stop({ code: 1, phase: 'external', pending: waiting }, '⏸ 自动模式在等外部的里程碑前停下了',
+        `${waiting.map(item => item.rel).join('、')} 在 .opencode/workflows.json 的 autopilot.externalMilestones 里：它要等别人先做完，自动模式不替你推进。没有评审，也没有开始写代码。外部的事情办完后，从配置里去掉它（或者不带 --autopilot）再继续。`)
+    }
+  }
 
   const toRefine = steps.filter(item => item.step === 'refine').map(item => item.milestone)
   if (toRefine.length > 0) {
@@ -369,6 +392,7 @@ function createDeps(options, mailConfig) {
       const upstream = git(['rev-parse', '@{u}'], cwd)
       return upstream.status !== 0 || upstream.stdout.trim() !== git(['rev-parse', 'HEAD'], cwd).stdout.trim()
     }),
+    externalMilestones: () => { try { return loadConfig(root).autopilot.externalMilestones } catch { return [] } },
     interrupted: () => interrupted,
     log: text => process.stdout.write(text),
     mailFailure: async (subject, text) => {

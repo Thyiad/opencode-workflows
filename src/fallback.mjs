@@ -272,7 +272,11 @@ export function validateDecision(value, nexts, nonce = null) {
   for (const key of ['actionsTaken', 'userActions']) {
     if (!Array.isArray(value[key]) || value[key].some(item => typeof item !== 'string')) return `${key} 不是字符串数组`
   }
-  const extra = Object.keys(value).filter(key => !['nonce', 'next', 'rootCause', 'summary', 'actionsTaken', 'userActions'].includes(key))
+  if (value.tradeoffs !== undefined) {
+    const bad = !Array.isArray(value.tradeoffs) || value.tradeoffs.some(item => !item || typeof item !== 'object' || ['point', 'choice', 'reason'].some(key => typeof item[key] !== 'string' || !item[key].trim()))
+    if (bad) return 'tradeoffs 不是 { point, choice, reason } 数组'
+  }
+  const extra = Object.keys(value).filter(key => !['nonce', 'next', 'rootCause', 'summary', 'actionsTaken', 'userActions', 'tradeoffs'].includes(key))
   if (extra.length) return `多出了字段：${extra.join('、')}`
   return null
 }
@@ -294,18 +298,18 @@ export function decisionSlot(dir, round, random = () => randomBytes(8).toString(
   return { file: join(dir, `round-${round}.json`), nonce: random() }
 }
 
-export function answerSection({ file, nonce, nexts }) {
+export function answerSection({ file, nonce, nexts, tradeoffs = false }) {
   return [
     '## Your answer',
     '',
     `Your structured answer is a file, not your reply: when you are done, write exactly one JSON object to \`${file}\` with the write tool. The wrapper reads only that file; a missing or malformed file counts as a failed round. Write it last, after every other change, and change nothing afterwards. Then end your turn with one short line.`,
     '',
     '```json',
-    JSON.stringify({ nonce, next: nexts.join(' | '), rootCause: '一句话根因', summary: '分析与处理经过', actionsTaken: ['已经做了什么，每项一句'], userActions: ['需要用户做什么，每项一句；不需要时为空数组'] }, null, 2),
+    JSON.stringify({ nonce, next: nexts.join(' | '), rootCause: '一句话根因', summary: '分析与处理经过', actionsTaken: ['已经做了什么，每项一句'], userActions: ['需要用户做什么，每项一句；不需要时为空数组'], ...(tradeoffs ? { tradeoffs: [{ point: '卡住的点', choice: '定下的取舍', reason: '为什么这样定' }] } : {}) }, null, 2),
     '```',
     '',
     `- \`nonce\` is exactly \`${nonce}\`; \`next\` is one of ${nexts.map(next => `\`${next}\``).join(', ')}.`,
-    '- `rootCause` and `summary` are non-empty strings, `actionsTaken` and `userActions` arrays of strings; no other fields.',
+    tradeoffs ? '- `rootCause` and `summary` are non-empty strings, `actionsTaken` and `userActions` arrays of strings, `tradeoffs` an array of { point, choice, reason } objects with non-empty strings (one per stuck point you settled by choosing; an empty array when none); no other fields.' : '- `rootCause` and `summary` are non-empty strings, `actionsTaken` and `userActions` arrays of strings; no other fields.',
     '- Write the text fields in Simplified Chinese, `rootCause` as one line.',
     '',
   ].join('\n')
