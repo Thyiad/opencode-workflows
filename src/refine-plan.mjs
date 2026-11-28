@@ -94,7 +94,7 @@ import { canHandover, checkClaude, handover, runClaude, sessionLines } from './c
 import { DEFAULT_PLAN_SIZE, isMain, loadConfig, repoRootOf } from './config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import {
-  MILESTONE_NUMBER, MIN_OPENCODE_VERSION, acceptanceCommands, crossRepoTarget, expandCommand, formatDuration, installInterruptHandler, listMilestones,
+  MILESTONE_NUMBER, MIN_OPENCODE_VERSION, acceptanceCommands, agentModels, crossRepoTarget, expandCommand, formatDuration, installInterruptHandler, listMilestones,
   milestoneTitle, opencodeVersionSupported, parseNumberSpec, readProcessTable, run, selectMilestones, splitFrontmatter, stoppedNote, trackRoot, windowsShellCommand,
 } from './run-milestones.mjs'
 
@@ -1191,24 +1191,6 @@ export async function refineSpec(options, deps) {
 function fail(message) {
   process.stderr.write(`\n✗ ${message}\n`)
   process.exit(1)
-}
-
-function agentModels(repo, names) {
-  const opencode = process.env.OPENCODE_BIN || 'opencode'
-  const args = ['debug', 'agents', '--standalone']
-  const windows = process.platform === 'win32'
-  const result = spawnSync(windows ? windowsShellCommand(opencode, args) : opencode, windows ? [] : args, {
-    cwd: repo, encoding: 'utf8', shell: windows, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
-  })
-  if (result.status !== 0) throw new Error(`无法读取 OpenCode agent 配置：${result.error?.message ?? result.stderr.trim()}`)
-  const agents = JSON.parse(result.stdout)
-  const models = {}
-  for (const name of names) {
-    const model = agents.find(agent => agent.id === name)?.model
-    if (!model?.providerID || !model.id) throw new Error(`找不到 ${name} 的模型。请检查 OpenCode agent 配置和它引用的模型文件。`)
-    models[name] = `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ''}`
-  }
-  return models
 }
 
 // The plan, its repository, documents and models, checked; shared by the full
