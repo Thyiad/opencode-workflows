@@ -68,8 +68,8 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
   .opencode/workflows.json 的 autopilot.stopFor 里的主题、autopilot.externalMilestones 里的里程碑仍然交给你。继续命令里会带着它。
   写代码阶段同样生效（也传给 run-milestones-auto）：实现失败时兜底会话把取舍写进里程碑目录的 NOTES.md 并记入邮件；
   改服务器、碰密钥和线上数据、需求相悖、安全拿不准的仍然交给你。
-两边都给：--fix-rounds、--fallback-timeout-minutes（旧名 --claude-timeout-minutes）、--fallback-model、
-          --opencode-server、--notify-config、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
+两边都给：--fix-rounds、--fallback-timeout-minutes（旧名 --claude-timeout-minutes）、--fallback-provider（旧名 --fixer）、
+          --fallback-model、--opencode-server、--config（旧名 --notify-config）、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
 兜底会话的服务和模型怎么选见 refine-plan --help。
 
@@ -82,12 +82,12 @@ const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true
 // Given once: the printed command to continue must not start the convergence count anew again.
 const ONCE = new Set(['--fresh'])
 const SHARED = new Map([
-  ['--fix-rounds', true], ['--fallback-timeout-minutes', true], ['--fallback-model', true], ['--opencode-server', true],
-  ['--notify-config', true], ['--no-handover', false],
+  ['--fix-rounds', true], ['--fallback-timeout-minutes', true], ['--fallback-provider', true], ['--fallback-model', true], ['--opencode-server', true],
+  ['--config', true], ['--no-handover', false],
   ['--agent-timeout-hours', true], ['--stall-minutes', true], ['--stall-cpu-seconds', true],
 ])
 // Old names, passed on under the new one so the two commands do not both warn.
-const RENAMED = new Map([['--claude-timeout-minutes', '--fallback-timeout-minutes']])
+const RENAMED = new Map([['--claude-timeout-minutes', '--fallback-timeout-minutes'], ['--notify-config', '--config'], ['--fixer', '--fallback-provider']])
 // The options of run-milestones-auto and the runner that take a value; the others are flags.
 const AUTO_VALUE = new Set(['--command-timeout-minutes'])
 
@@ -113,7 +113,7 @@ export function parseArgs(argv, cwd = process.cwd()) {
     else if (arg === '-h' || arg === '--help') options.help = true
     else if (REFINE_ONLY.has(arg) || SHARED.has(arg)) {
       const pair = (REFINE_ONLY.get(arg) ?? SHARED.get(arg)) ? [arg, value()] : [arg]
-      if (arg === '--notify-config') { options.notifyConfig = resolve(cwd, pair[1]); pair[1] = options.notifyConfig }
+      if (arg === '--config') { options.notifyConfig = resolve(cwd, pair[1]); pair[1] = options.notifyConfig }
       if (arg === '--accept-decisions') options.acceptDecisions = true
       if (arg === '--autopilot') { options.autopilot = true; options.autoArgs.push(arg) }
       options.refineArgs.push(...pair)

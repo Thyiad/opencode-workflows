@@ -30,13 +30,15 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
 import {
-  DEFAULT_TIMEOUT_MINUTES, SESSION_NOTE, answerSection, decisionSlot, fallbackSettings, handover as handoverSession, humanRules, modelLabel,
-  prepareFallback, recordSession, runId as newRunId, runRound, serverLabel, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
+  DEFAULT_TIMEOUT_MINUTES, decisionSlot, fallbackSettings, humanRules, modelLabel,
+  recordSession, runId as newRunId, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
 } from './fallback.mjs'
+import { PROMPTS, prepareProvider } from './fallback-provider.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { isExternal } from './refine-and-run.mjs'
 import { MILESTONE_NUMBER, acceptanceCommands, listMilestones, milestoneTitle, protectedBranch, statusOf } from './run-milestones.mjs'
 import { tradeoffLines, tradeoffsOf } from './tradeoffs.mjs'
+import { readUserConfig } from './user-config.mjs'
 
 const root = repoRootOf()
 const here = dirname(fileURLToPath(import.meta.url))
@@ -46,7 +48,7 @@ const logsDir = join(root, '.milestone-logs')
 export const USAGE = `用法：auto-milestones [选项]
 
 无人值守地一个接一个推进里程碑，不需要开着 opencode 会话：
-  1. 取 specs/ 里（--from/--to 范围内）第一个还没实现的里程碑；没有的话，让 OpenCode 兜底会话读设计文档，
+  1. 取 specs/ 里（--from/--to 范围内）第一个还没实现的里程碑；没有的话，让兜底会话（默认 OpenCode，见 --fallback-provider）读设计文档，
      起草下一个里程碑的 specs/NN-*/plan.md。起草结果先检查（只新建了一个里程碑目录、没改别的文件、
      plan.md 不超过 planSize.maxBytes、「## 验收命令」能解析），再提交。
   2. 运行 refine-and-run --only NN --autopilot：评审 plan、提交、实现、审查、验收、提交并推送。
@@ -60,9 +62,9 @@ export const USAGE = `用法：auto-milestones [选项]
   --to <编号>                   做到这个编号为止
   --max <n>                     本次最多做几个里程碑（默认 0 = 不限）
   --dry-run                     只显示下一步要做什么
-  --fallback-model <provider/model>、--opencode-server <url>、--fallback-timeout-minutes <n>（默认 ${DEFAULT_TIMEOUT_MINUTES}）
+  --fallback-provider <名字>、--fallback-model <provider/model>、--opencode-server <url>、--fallback-timeout-minutes <n>（默认 ${DEFAULT_TIMEOUT_MINUTES}）
                                 起草会话的设置，也原样传给 refine-and-run
-  --notify-config <文件>        邮件配置（默认 ~/.opencode-workflows/notify.env），也传给 refine-and-run
+  --config <文件>               用户配置（邮件和兜底，默认 ~/.opencode-workflows/config.env），也传给 refine-and-run；旧名 --notify-config 仍可用
   --no-handover                 起草要你决定时，不让会话整理交接摘要；也传给 refine-and-run
   -h, --help                    显示本说明
 其余参数（--fix-rounds、--max-rounds、--allow-main……）原样传给 refine-and-run；--autopilot 总是带上。
@@ -72,11 +74,12 @@ export const USAGE = `用法：auto-milestones [选项]
 `
 
 // Ours, and given to refine-and-run as well: option → whether it takes a value.
-const SHARED = new Map([['--fallback-model', true], ['--opencode-server', true], ['--fallback-timeout-minutes', true], ['--notify-config', true], ['--no-handover', false]])
+const SHARED = new Map([['--fallback-provider', true], ['--fixer', true], ['--fallback-model', true], ['--opencode-server', true], ['--fallback-timeout-minutes', true],
+  ['--config', true], ['--notify-config', true], ['--no-handover', false]])
 
 export function parseArgs(argv) {
   const options = { from: null, to: null, max: 0, dryRun: false, help: false, handover: true, fallbackModel: null, opencodeServer: null,
-    fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, notifyConfig: DEFAULT_CONFIG_FILE, passArgs: [] }
+    fallbackProvider: null, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, notifyConfig: DEFAULT_CONFIG_FILE, passArgs: [] }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => {
@@ -93,10 +96,11 @@ export function parseArgs(argv) {
     else if (arg === '--only') throw new Error('不接受 --only：范围用 --from/--to')
     else if (SHARED.has(arg)) {
       const pair = SHARED.get(arg) ? [arg, value()] : [arg]
+      if (arg === '--fallback-provider' || arg === '--fixer') options.fallbackProvider = pair[1]
       if (arg === '--fallback-model') options.fallbackModel = pair[1]
       if (arg === '--opencode-server') options.opencodeServer = pair[1]
       if (arg === '--fallback-timeout-minutes') options.fallbackTimeoutMinutes = Number(pair[1])
-      if (arg === '--notify-config') { options.notifyConfig = resolve(pair[1]); pair[1] = options.notifyConfig }
+      if (arg === '--config' || arg === '--notify-config') { options.notifyConfig = resolve(pair[1]); pair[1] = options.notifyConfig }
       if (arg === '--no-handover') options.handover = false
       options.passArgs.push(...pair)
     } else if (arg.startsWith('-')) {
@@ -147,12 +151,12 @@ export const DRAFT_DECISIONS = ['drafted', 'done', 'wait', 'give-up']
 const STATUS_TEXT = { done: '已实现', 'approved-uncommitted': '已实现未提交', pending: '未实现' }
 
 export function draftPrompt(context) {
-  const { repo, milestones, from = null, to = null, external = [], stopFor = [], planSize, protectedDocs = [], machineNotes = [], slot } = context
+  const { repo, milestones, from = null, to = null, external = [], stopFor = [], planSize, protectedDocs = [], machineNotes = [], slot, prompt = PROMPTS.opencode } = context
   const target = planSize.warnBytes > 0 ? Math.min(planSize.warnBytes, 40_000) : 40_000
   return [
     '# Unattended: draft the next milestone plan',
     '',
-    'You were started by `auto-milestones`, which takes the milestones of this repository one after another with nobody watching. Every milestone that exists under `specs/` is implemented; your job is to draft the plan of the next one, so the wrapper can have it reviewed and implemented. This is a fallback session on the user\'s OpenCode service. Write your structured answer last (see "Your answer"); the wrapper acts on `next` and emails your text fields to the user.',
+    `You were started by \`auto-milestones\`, which takes the milestones of this repository one after another with nobody watching. Every milestone that exists under \`specs/\` is implemented; your job is to draft the plan of the next one, so the wrapper can have it reviewed and implemented. ${prompt.where} Write your structured answer last (see "Your answer"); the wrapper acts on \`next\` and emails your text fields to the user.`,
     '',
     '## Where things stand',
     '',
@@ -166,7 +170,7 @@ export function draftPrompt(context) {
     '',
     '1. Read the section 「里程碑自动推进」 of `AGENTS.md`, then the design documents it and `README.md` point to, and find the milestone table. The next milestone is the first one after the last implemented one that has no directory under `specs/`. Check that every milestone it depends on is implemented.',
     `2. Draft \`specs/<NN>-<short-name>/plan.md\` the way the existing plans are written: read \`specs/00-conventions.md\` and the two most recent plans first. \`NN\` is the milestone number with at least two digits. The first heading is \`# M<number>：<title>\`. Scope only this milestone as the design documents describe it: do not add features, do not pull in later milestones. It needs a \`## 验收命令\` section with one \`\`\`bash block, one complete command per line. Keep it at most about ${target} bytes (\`wc -c\`): the review grows a plan by about 20%, and over ${planSize.maxBytes || 'the limit'} bytes it is not reviewed at all.`,
-    '3. Where the design documents leave something open that you have to settle to write the plan, choose the simplest option that keeps their goals, write it into the plan as an explicit trade-off (what is accepted, what is left out, why), and list it in `tradeoffs` of your answer. A separate `NOTES.md` next to the plan is allowed for anything the implementer should know.',
+    '3. Where the design documents leave something open that you have to settle to write the plan, choose the simplest option that keeps their goals, write it into the plan as an explicit trade-off (what is accepted, what is left out, why), and list it in `tradeoffs` of your answer (autopilot is on for this run). A separate `NOTES.md` next to the plan is allowed for anything the implementer should know.',
     '',
     '## Choose `next`',
     '',
@@ -183,9 +187,9 @@ export function draftPrompt(context) {
     '- Do not implement anything and do not review the plan yourself: `refine-and-run` reviews it next.',
     '- Read big files with grep, not whole. Never copy secrets into files or into your answer.',
     '',
-    SESSION_NOTE,
+    prompt.sessionNote,
     ...(machineNotes.length ? ['## Known facts about this machine', '', ...machineNotes.map(note => `- ${note}`), ''] : []),
-    answerSection({ file: slot.file, nonce: slot.nonce, nexts: DRAFT_DECISIONS, tradeoffs: true }),
+    prompt.answer({ slot, nexts: DRAFT_DECISIONS, tradeoffs: true }),
   ].join('\n')
 }
 
@@ -239,12 +243,12 @@ export async function autoMilestones(options, deps) {
       lines.push('')
     }
     lines.push(...tradeoffLines(tradeoffsOf(rounds)))
-    if (session) lines.push(...sessionLines({ session, endpoint: deps.endpoint ?? null, handedOver, noHandover: !options.handover }), '')
+    if (session) lines.push(...(deps.sessionLines ?? sessionLines)({ session, endpoint: deps.endpoint ?? null, handedOver, noHandover: !options.handover }), '')
     if (outcome !== 'finished') lines.push(`处理好后继续：${carryOn}`, '  （已实现的里程碑跳过，已有 plan 的直接评审、实现）', '')
     const text = `${lines.join('\n')}\n`
     deps.log(`\n${subject}\n\n${text}`)
     await deps.mail(subject, text)
-    return { outcome, code, reason, finished, drafted }
+    return { outcome, code, reason, finished, drafted, handover: handedOver && session.stopped !== false ? session : null }
   }
 
   if (deps.dirty().length) {
@@ -268,16 +272,16 @@ export async function autoMilestones(options, deps) {
 
     if (!next) {
       const problem = await deps.fallbackProblem()
-      if (problem) return stop({ outcome: 'failed', code: 1, reason: `specs/ 里的里程碑都已实现，要起草下一个，但没有可用的 OpenCode 兜底会话：${problem}` })
+      if (problem) return stop({ outcome: 'failed', code: 1, reason: `specs/ 里的里程碑都已实现，要起草下一个，但没有可用的 ${deps.fallbackLabel ?? 'OpenCode 兜底会话'}：${problem}` })
       round += 1
       const slot = deps.slot(round)
       const prompt = draftPrompt({
-        ...deps.context(), milestones: all.map(item => ({ ...item, status: deps.status(item) })),
+        prompt: deps.prompt, ...deps.context(), milestones: all.map(item => ({ ...item, status: deps.status(item) })),
         from: options.from, to: options.to, external: deps.external(), stopFor: deps.stopFor(), slot,
       })
       const before = deps.snapshot()
       const head = deps.head()
-      deps.log(`\n━━ specs/ 里的里程碑都已实现，交给 OpenCode 兜底会话起草下一个 plan（第 ${round} 次起草）━━\n`)
+      deps.log(`\n━━ specs/ 里的里程碑都已实现，交给 ${deps.fallbackLabel ?? 'OpenCode 兜底会话'}起草下一个 plan（第 ${round} 次起草）━━\n`)
       const answer = await deps.draft({ prompt, slot })
       const session = answer.session ?? null
       if (session) session.stopped = answer.stopped !== false
@@ -369,9 +373,11 @@ function createDeps(options, config, mailConfig) {
   const ready = async () => {
     if (fallback) return fallback
     try {
-      const settings = fallbackSettings({ flags: { model: options.fallbackModel, server: options.opencodeServer }, config })
-      fallback = { ...(await prepareFallback({ settings, directory: root })), settings }
-      if (!fallback.problem) process.stdout.write(`起草会话：${serverLabel(fallback.endpoint)}；模型 ${modelLabel(settings.model)}（${settings.modelSource}）\n`)
+      const settings = fallbackSettings({
+        flags: { provider: options.fallbackProvider, model: options.fallbackModel, server: options.opencodeServer }, user: readUserConfig(options.notifyConfig),
+      })
+      fallback = await prepareProvider({ settings, directory: root })
+      if (!fallback.problem) process.stdout.write(`起草会话：${fallback.describe}（${fallback.label}，${settings.providerSource}）\n`)
     } catch (error) {
       fallback = { problem: error.message }
     }
@@ -380,6 +386,9 @@ function createDeps(options, config, mailConfig) {
   const deps = {
     mailTag: `[${config.name}]`,
     get endpoint() { return fallback?.endpoint ?? null },
+    get fallbackLabel() { return fallback?.label },
+    get prompt() { return fallback?.prompt },
+    get sessionLines() { return fallback?.sessionLines },
     milestones: () => (existsSync(join(root, 'specs')) ? listMilestones() : [])
       .filter(item => existsSync(join(item.dir, 'plan.md')))
       .map(item => ({ ...item, title: milestoneTitle(readFileSync(join(item.dir, 'plan.md'), 'utf8'), item.name) })),
@@ -394,13 +403,14 @@ function createDeps(options, config, mailConfig) {
     slot: number => decisionSlot(answersDir, number),
     context: () => ({ repo: root, planSize: config.planSize, protectedDocs: config.protectedDocs, machineNotes: config.machineNotes }),
     draft: async ({ prompt, slot }) => {
-      const { api, endpoint, settings } = await ready()
+      const provider = await ready()
+      const { endpoint, settings } = provider
       const controller = new AbortController()
       const cancel = () => controller.abort()
       cancellers.add(cancel)
       try {
-        return await runRound({
-          api, prompt, slot, nexts: DRAFT_DECISIONS, timeoutMs: options.fallbackTimeoutMinutes * 60_000, signal: controller.signal,
+        return await provider.runRound({
+          prompt, slot, nexts: DRAFT_DECISIONS, timeoutMs: options.fallbackTimeoutMinutes * 60_000, signal: controller.signal,
           logFile: join(logsDir, `auto-milestones-draft-${stamp()}.log`),
           create: {
             title: sessionTitle({ repo: config.name, label: '下一个里程碑', purpose: '起草 plan' }),
@@ -411,7 +421,7 @@ function createDeps(options, config, mailConfig) {
           },
           onSession: created => recordSession(join(logsDir, 'fallback-sessions.jsonl'), {
             command: 'auto-milestones', run, sessionId: created.id, title: created.title, directory: created.directory,
-            server: endpoint.url, model: modelLabel(settings.model),
+            provider: provider.id, server: endpoint?.url ?? null, model: provider.id === 'opencode' ? modelLabel(settings.model) : null,
           }),
         })
       } finally {
@@ -431,12 +441,13 @@ function createDeps(options, config, mailConfig) {
     },
     runMilestone: milestone => runChild(refineAndRunScript, ['--only', milestone.number, '--autopilot', ...options.passArgs]),
     handover: async session => {
-      const { api } = await ready()
-      return handoverSession({
-        api, session, continueCommand: continueCommand(options.argv), rules: humanRules({ directory: root, editable: ['specs/**'], protect }),
+      const provider = await ready()
+      return provider.handover({
+        session, continueCommand: continueCommand(options.argv), rules: humanRules({ directory: root, editable: ['specs/**'], protect }),
         timeoutMs: Math.min(10, options.fallbackTimeoutMinutes) * 60_000, logFile: join(logsDir, `auto-milestones-handover-${stamp()}.log`),
       })
     },
+    afterMail: async (session, cwd) => (await ready()).afterMail?.(session, cwd),
     interrupted: () => interrupted,
     mail: async (subject, text) => {
       if (!mailConfig) { process.stdout.write('（邮件通知未启用，没有发邮件。）\n'); return }
@@ -454,7 +465,7 @@ function dryRun(options, deps) {
     process.stdout.write(`下一步：${next.rel}（${next.title}）已有 plan，运行 refine-and-run --only ${next.number} --autopilot ${options.passArgs.join(' ')}\n`)
     if (isExternal(next, deps.external())) process.stdout.write('  ⚠ 它在 autopilot.externalMilestones 里：实际运行时会在它之前停下。\n')
   } else {
-    process.stdout.write(`下一步：specs/ 里${options.from || options.to ? '范围内' : ''}的里程碑都已实现，让 OpenCode 兜底会话读设计文档起草下一个 plan，检查、提交后再运行 refine-and-run --autopilot。\n`)
+    process.stdout.write(`下一步：specs/ 里${options.from || options.to ? '范围内' : ''}的里程碑都已实现，让兜底会话读设计文档起草下一个 plan，检查、提交后再运行 refine-and-run --autopilot。\n`)
   }
   process.stdout.write(`之后一个接一个做下去${options.to ? `，到 M${Number(options.to)} 为止` : ''}${options.max ? `，最多 ${options.max} 个` : ''}。\n`)
   return 0
@@ -479,6 +490,8 @@ async function main() {
     })
   }
   const result = await autoMilestones(options, deps)
+  // Claude reopens the session in this terminal, Kimi writes its summary into it; OpenCode summed up before the mail.
+  if (result.handover && deps.afterMail) await deps.afterMail(result.handover, root)
   process.exit(result.code)
 }
 

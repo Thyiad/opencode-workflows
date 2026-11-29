@@ -379,7 +379,8 @@ test('end to end: --dry-run reads the state of each milestone from git', () => {
     assert.match(result.stdout, /specs\/37-refined（37-refined：示例）：不用评审/u)
     assert.match(result.stdout, /specs\/38-edited（38-edited：示例）：评审 plan，通过后提交/u)
     assert.match(result.stdout, /specs\/39-recommitted（39-recommitted：示例）：评审 plan，通过后提交/u)
-    assert.match(result.stdout, /全部评审通过后，实现：run-milestones-auto --from 35 --notify-config /u)
+    // The old name still works and is passed on under the new one.
+    assert.match(result.stdout, /全部评审通过后，实现：run-milestones-auto --from 35 --config /u)
     assert.doesNotMatch(result.stdout, /--allow-main/u)
     git('branch', '-m', 'main')
     const onMain = spawnSync(process.execPath, [SCRIPT, '--from', '35', '--dry-run', '--notify-config', join(dir, 'no-mail.env')], { cwd: dir, encoding: 'utf8' })

@@ -43,7 +43,8 @@
 //   --fallback-timeout-minutes <n>   one round (default 60); --claude-timeout-minutes is its old name
 //   --fallback-model <provider/model>  the session's model (see fallback.mjs for the precedence)
 //   --opencode-server <url>          the OpenCode service (default: the registered background service)
-//   --notify-config <file>           mail settings (default ~/.opencode-workflows/notify.env)
+//   --config <file>                  the user settings, mail and fallback (default ~/.opencode-workflows/config.env)
+//   --fallback-provider <name>       who falls back this time: opencode, claude or kimi
 //   --no-handover                    no handover summary; the session keeps its unattended permissions
 //   -h, --help                       usage (USAGE below, in Chinese for the user)
 // --dry-run and --report only call the runner.
@@ -58,12 +59,14 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
 import {
-  DEFAULT_TIMEOUT_MINUTES, SESSION_NOTE, answerSection, decisionSlot, fallbackSettings, handover as handoverSession, humanRules, modelLabel,
-  prepareFallback, recordSession, runId as newRunId, runRound, serverLabel, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
+  DEFAULT_TIMEOUT_MINUTES, decisionSlot, fallbackSettings, humanRules, modelLabel,
+  recordSession, runId as newRunId, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
 } from './fallback.mjs'
+import { PROMPTS, prepareProvider } from './fallback-provider.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { continueSelection, formatDuration, listMilestones, milestoneTitle, protectedBranch, selectMilestones, statusOf, stopTrees, summarizeTimings, targetOf } from './run-milestones.mjs'
 import { tradeoffLines, tradeoffsOf } from './tradeoffs.mjs'
+import { readUserConfig } from './user-config.mjs'
 
 // The repository this run works on (the current directory's), and the runner
 // next to this file in the package.
@@ -97,7 +100,8 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   --fallback-timeout-minutes <n>      一轮兜底的时间上限（默认 ${DEFAULT_TIMEOUT_MINUTES}）；旧名 --claude-timeout-minutes 仍可用
   --fallback-model <provider/model>   兜底会话的模型（优先级见下）
   --opencode-server <url>             兜底会话所在的 OpenCode 服务（默认：桌面端登记的后台服务）
-  --notify-config <文件>              邮件配置（默认 ~/.opencode-workflows/notify.env）
+  --config <文件>                     用户配置（邮件和兜底，默认 ~/.opencode-workflows/config.env）；旧名 --notify-config 仍可用
+  --fallback-provider <名字>          这次用谁兜底：opencode（默认）、claude 或 kimi；平时写在 config.env 的 FALLBACK_PROVIDER；旧名 --fixer 仍可用
   --no-handover                       放弃后不让会话整理交接摘要，会话保持无人值守时的权限
   --autopilot                         默认关闭。失败时让兜底会话把实现和审查里的取舍点自己定下：写进里程碑目录的 NOTES.md，
                                       并记入邮件的「自动定的取舍」；改服务器、碰密钥和线上数据、需求相悖、安全拿不准、
@@ -128,7 +132,7 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
 `
 
 export function parseArgs(argv) {
-  const options = { fixRounds: 2, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackModel: null, opencodeServer: null,
+  const options = { fixRounds: 2, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackProvider: null, fallbackModel: null, opencodeServer: null,
     notifyConfig: DEFAULT_CONFIG_FILE, handover: true, autopilot: false, help: false, runnerArgs: [], deprecated: [] }
   const value = index => {
     if (argv[index] === undefined) throw new Error(`${argv[index - 1]} 需要一个值`)
@@ -143,7 +147,12 @@ export function parseArgs(argv) {
       options.deprecated.push('--claude-timeout-minutes 已改名为 --fallback-timeout-minutes（旧名仍然有效）')
     } else if (arg === '--fallback-model') options.fallbackModel = value(++index)
     else if (arg === '--opencode-server') options.opencodeServer = value(++index)
-    else if (arg === '--notify-config') options.notifyConfig = resolve(value(++index))
+    else if (arg === '--config' || arg === '--notify-config') options.notifyConfig = resolve(value(++index))
+    else if (arg === '--fallback-provider') options.fallbackProvider = value(++index)
+    else if (arg === '--fixer') {
+      options.fallbackProvider = value(++index)
+      options.deprecated.push('--fixer 已改名为 --fallback-provider（旧名仍然有效）')
+    }
     else if (arg === '--no-handover') options.handover = false
     else if (arg === '--autopilot') options.autopilot = true
     else if (arg === '-h' || arg === '--help') options.help = true
@@ -235,12 +244,12 @@ export const ALWAYS_PROTECTED = ['specs/**/plan.md', 'specs/00-conventions.md']
 // The prompt of the first round. Later rounds continue the same session and get
 // followUpPrompt() instead.
 export function fixPrompt(context) {
-  const { milestone, target, round, maxRounds, runnerCommand, repoRoot, runnerPath = 'run-milestones.mjs', protectedDocs = [], machineNotes = [], slot } = context
+  const { milestone, target, round, maxRounds, runnerCommand, repoRoot, runnerPath = 'run-milestones.mjs', protectedDocs = [], machineNotes = [], slot, prompt = PROMPTS.opencode } = context
   const protectedList = [...ALWAYS_PROTECTED, ...protectedDocs].map(item => `\`${item}\``)
   return [
     `# Unattended milestone fix: ${milestone.name}`,
     '',
-    'You were started by `run-milestones-auto` because the milestone runner `run-milestones` failed. This is a fallback session on the user\'s OpenCode service, with nobody watching. Investigate, fix what you safely can, verify, then write your structured answer (see "Your answer"). The wrapper acts on `next` and emails your text fields to the user.',
+    `You were started by \`run-milestones-auto\` because the milestone runner \`run-milestones\` failed. ${prompt.where} Investigate, fix what you safely can, verify, then write your structured answer (see "Your answer"). The wrapper acts on \`next\` and emails your text fields to the user.`,
     '',
     '## The failure',
     '',
@@ -262,7 +271,7 @@ export function fixPrompt(context) {
     '- `resume`: the implementation itself is unfinished (the agent timed out, crashed or stopped before completing plan.md). The wrapper clears STATUS and re-runs with `--resume`; a fresh agent finishes the work. Do not implement the rest of the plan yourself.',
     '- `give-up`: you cannot fix it safely, or the fix needs the user: a decision, a credential, a desktop application to close, a system or security setting, a conflict between plan.md and reality. Put the exact steps in `userActions`.',
     '',
-    `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, from the paired phone or the desktop.`,
+    `This is round ${round} of at most ${maxRounds}. After \`give-up\` or the last round the user takes over this very session, ${prompt.takeoverWhere}.`,
     '',
     '## Rules',
     '',
@@ -276,9 +285,9 @@ export function fixPrompt(context) {
     '- Do not decide product requirements for the user: when the plan and reality disagree, explain the options in `userActions`.',
     '',
     ...(context.autopilot ? autopilotFixSection(context) : []),
-    SESSION_NOTE,
+    prompt.sessionNote,
     ...(machineNotes.length > 0 ? ['## Known facts about this machine', '', ...machineNotes.map(note => `- ${note}`), ''] : []),
-    answerSection({ file: slot.file, nonce: slot.nonce, nexts: DECISIONS, tradeoffs: Boolean(context.autopilot) }),
+    prompt.answer({ slot, nexts: DECISIONS, tradeoffs: Boolean(context.autopilot) }),
   ].join('\n')
 }
 
@@ -302,7 +311,7 @@ export function autopilotFixSection(context) {
 }
 
 export function followUpPrompt(context) {
-  const { round, maxRounds, runnerCommand, previous, slot } = context
+  const { round, maxRounds, runnerCommand, previous, slot, prompt = PROMPTS.opencode } = context
   const applied = previous.applied && previous.applied !== previous.decision?.next
     ? ` The wrapper applied it as \`${previous.applied}\`: ${previous.note}` : ''
   return [
@@ -314,7 +323,7 @@ export function followUpPrompt(context) {
     '',
     'Same job, rules and machine facts as before. If this is the same root cause and you cannot fix it for good, choose `give-up` and tell the user exactly what to do. This round answers in a new file with a new nonce:',
     '',
-    answerSection({ file: slot.file, nonce: slot.nonce, nexts: DECISIONS, tradeoffs: Boolean(context.autopilot) }),
+    prompt.answer({ slot, nexts: DECISIONS, tradeoffs: Boolean(context.autopilot) }),
   ].join('\n')
 }
 
@@ -419,7 +428,7 @@ export function failureReport(report) {
   lines.push('日志：')
   if (failed.runnerLog) lines.push(`  驱动脚本：${failed.runnerLog}`)
   lines.push(`  耗时记录：${join(report.repoRoot, '.milestone-logs', 'timings.jsonl')}`, '')
-  if (session) lines.push(...sessionLines({ session, endpoint: report.endpoint, handedOver: report.handedOver, noHandover: report.noHandover }), '')
+  if (session) lines.push(...(report.sessionLines ?? sessionLines)({ session, endpoint: report.endpoint, handedOver: report.handedOver, noHandover: report.noHandover }), '')
   lines.push(`修好后继续：${resumeCommand}`)
   if (failed.milestone) lines.push('  （STATUS 已是 APPROVED 时直接重新验收；改过代码、只差审查时加 --review；接着未完成的实现做加 --resume。都会照常审查、验收后才提交）')
   lines.push('')
@@ -476,6 +485,7 @@ export async function autoRun(options, deps) {
         .filter(entry => entry.lines.length),
       timings: summarizeTimings(deps.timingsSince(timingsMark)),
       session, endpoint: deps.endpoint ?? null, handedOver, noHandover: Boolean(session) && !options.handover, restricted: isRestricted(options.runnerArgs),
+      ...(deps.sessionLines ? { sessionLines: deps.sessionLines } : {}),
       ...extra,
     }
     const { subject, text } = outcome === 'success' ? successReport(report) : failureReport(report)
@@ -551,7 +561,7 @@ export async function autoRun(options, deps) {
     }
     // No service or no model: report it; the fallback never falls back to itself.
     if (deps.fallbackProblem) {
-      return deliver('failure', { failed, continueCommand, reason: `没有交给 OpenCode 兜底会话：${deps.fallbackProblem}` })
+      return deliver('failure', { failed, continueCommand, reason: `没有交给 ${deps.fallbackLabel ?? 'OpenCode 兜底会话'}：${deps.fallbackProblem}` })
     }
     // A session left running by an earlier round must not be continued, nor may the runner write files.
     const known = sessions.get(milestone.name)
@@ -569,13 +579,13 @@ export async function autoRun(options, deps) {
       statusPath: `${target.spec}/STATUS`, workingStatus: deps.workingStatus(milestone),
       attempts: deps.attemptsOf(milestone.name), tail: lastRun.tail.split(/\r?\n/u).slice(-60).join('\n'),
       gitStatus: deps.gitStatus(target.cwd),
-      autopilot: options.autopilot, stopFor: deps.stopFor?.() ?? [],
+      autopilot: options.autopilot, stopFor: deps.stopFor?.() ?? [], prompt: deps.prompt,
     }
     const before = deps.fingerprint(milestone)
     const notesBefore = options.autopilot && deps.notesHash ? deps.notesHash(milestone) : null
     const heads = new Map([...new Set([...repos, target.cwd])].map(cwd => [cwd, deps.head(cwd)]))
     const fallbackStarted = deps.now()
-    deps.log(`\n→ ${milestone.name} 失败，交给 OpenCode 兜底会话分析修复（第 ${context.round}/${options.fixRounds} 轮${known ? `，继续会话 ${known.id}` : '，新会话'}）……\n`)
+    deps.log(`\n→ ${milestone.name} 失败，交给 ${deps.fallbackLabel ?? 'OpenCode 兜底会话'}分析修复（第 ${context.round}/${options.fixRounds} 轮${known ? `，继续会话 ${known.id}` : '，新会话'}）……\n`)
     const answer = await deps.runFallback({
       prompt: known ? followUpPrompt(context) : fixPrompt(context),
       session: known ?? null, milestone, target, slot, round: context.round, timeoutMs: options.fallbackTimeoutMinutes * 60_000,
@@ -692,7 +702,7 @@ function createDeps({ mailConfig, command, config, fallback, options }) {
   const run = newRunId()
   const answersDir = join(logsDir, 'fallback', run)
   const sessionsFile = join(logsDir, 'fallback-sessions.jsonl')
-  const { endpoint = null, api = null, settings = null } = fallback
+  const { endpoint = null, settings = null } = fallback
   // The rules of one milestone's session: never the protected documents, never
   // the git commands that change history, never the workflows themselves.
   const rulesFor = (protectedDocs, human) => (human ? humanRules : unattendedRules)({ directory: root, protect: [...ALWAYS_PROTECTED, ...protectedDocs] })
@@ -761,27 +771,27 @@ function createDeps({ mailConfig, command, config, fallback, options }) {
       return file ? { path: join(logsDir, file), bytes: statSync(join(logsDir, file)).size } : null
     },
     runRunner,
-    fallbackProblem: fallback.problem ?? null,
+    fallbackProblem: fallback.problem ?? null, fallbackLabel: fallback.label, prompt: fallback.prompt, sessionLines: fallback.sessionLines,
     endpoint,
     decisionSlot: (name, round) => decisionSlot(join(answersDir, name), round),
-    runFallback: async ({ prompt, session, milestone, slot, timeoutMs, protectedDocs }) => {
+    runFallback: async ({ prompt, session, milestone, target, slot, timeoutMs, protectedDocs }) => {
       protectedOf.set(milestone.name, protectedDocs)
       const controller = new AbortController()
       // Not "<milestone>-…": the runner takes the newest such log as the
       // interrupted run's log for --resume.
       const logFile = join(logsDir, `fallback-${milestone.name}-${stamp()}.log`)
-      const promise = runRound({
-        api, session, prompt, slot, nexts: DECISIONS, timeoutMs, logFile, signal: controller.signal,
+      const promise = fallback.runRound({
+        session, prompt, slot, nexts: DECISIONS, timeoutMs, logFile, signal: controller.signal,
         create: {
           title: sessionTitle({ repo: config.name, label: `M${Number(milestone.number)}`, purpose: '实现失败兜底' }),
-          directory: root, model: settings.model, agent: settings.agent,
+          directory: root, model: settings.model, agent: settings.agent, addDirs: target?.cross ? [target.cwd] : [],
           metadata: { source: 'opencode-workflows', command: 'run-milestones-auto', run, milestone: milestone.name },
           permissions: rulesFor(protectedDocs, false),
           environment: sessionEnvironment(Object.keys(config.requiredEnv), process.env),
         },
         onSession: created => recordSession(sessionsFile, {
           command, run, milestone: milestone.name, sessionId: created.id, title: created.title, directory: created.directory,
-          server: endpoint.url, model: modelLabel(settings.model),
+          provider: fallback.id, server: endpoint?.url ?? null, model: fallback.id === 'opencode' ? modelLabel(settings.model) : null,
         }),
       })
       const cancel = async () => {
@@ -796,8 +806,8 @@ function createDeps({ mailConfig, command, config, fallback, options }) {
     },
     handover: async (session, { continueCommand, milestone } = {}) => {
       const controller = new AbortController()
-      const promise = handoverSession({
-        api, session, continueCommand: continueCommand ?? command, signal: controller.signal,
+      const promise = fallback.handover({
+        session, continueCommand: continueCommand ?? command, signal: controller.signal,
         rules: rulesFor(protectedOf.get(milestone) ?? [], true),
         timeoutMs: Math.min(10, options.fallbackTimeoutMinutes) * 60_000,
         logFile: join(logsDir, `fallback-handover-${stamp()}.log`),
@@ -836,13 +846,15 @@ function installInterruptHandler() {
 
 // The fallback's service and model, checked once before the run: a problem
 // does not stop the run, it only means a failure is reported without a fallback.
-async function setUpFallback(options, config) {
+async function setUpFallback(options) {
   if (options.fixRounds === 0) return { problem: '自动修复已关闭（--fix-rounds 0）' }
   let fallback
   try {
-    const settings = fallbackSettings({ flags: { model: options.fallbackModel, server: options.opencodeServer }, config })
-    fallback = await prepareFallback({ settings, directory: root })
-    if (!fallback.problem) process.stdout.write(`兜底会话：${serverLabel(fallback.endpoint)}；模型 ${modelLabel(settings.model)}（${settings.modelSource}）\n`)
+    const settings = fallbackSettings({
+      flags: { provider: options.fallbackProvider, model: options.fallbackModel, server: options.opencodeServer }, user: readUserConfig(options.notifyConfig),
+    })
+    fallback = await prepareProvider({ settings, directory: root })
+    if (!fallback.problem) process.stdout.write(`兜底会话：${fallback.describe}（${fallback.label}，${settings.providerSource}）\n`)
   } catch (error) {
     fallback = { problem: error.message }
   }
@@ -869,11 +881,13 @@ async function main() {
     process.stderr.write(`⚠ ${error.message}。本次不发邮件。\n`)
   }
   const config = loadConfig(root)
-  const fallback = await setUpFallback(options, config)
+  const fallback = await setUpFallback(options)
   installInterruptHandler()
   const command = `run-milestones-auto ${argv.join(' ')}`.trim()
   const result = await autoRun(options, createDeps({ mailConfig, command, config, fallback, options }))
   if (result.outcome === 'interrupted') process.exit(130)
+  // Claude reopens the session in this terminal, Kimi writes its summary into it; OpenCode summed up before the mail.
+  if (result.outcome === 'failure' && result.handedOver && result.session && fallback.afterMail) await fallback.afterMail(result.session, root)
   process.exit(result.outcome === 'success' ? 0 : 1)
 }
 

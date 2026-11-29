@@ -85,6 +85,18 @@ export const PROMPTS = {
 
 export const LABELS = { opencode: 'OpenCode 兜底会话', claude: 'Claude 兜底会话', kimi: 'Kimi 兜底会话' }
 
+// How to reopen a session by hand, and where the user takes it over.
+export const RESUME = {
+  opencode: session => `opencode --session ${session.id} ${session.directory}`,
+  claude: session => `claude --resume ${session.id}`,
+  kimi: session => `kimi -r ${session.id}`,
+}
+export const TAKEOVER_HINTS = {
+  opencode: '在已配对的手机 OpenCode App 或电脑上的 OpenCode 打开对应项目，在会话列表里按标题找；终端里也可以 opencode --session <会话 ID> <项目目录>。',
+  claude: '在对应的项目目录里运行 claude --resume <会话 ID>；要在手机 Claude App → Code 里接手，先在电脑上加 --remote-control 打开它。',
+  kimi: '电脑上在对应的项目目录里运行 kimi -r <会话 ID>，或在 Kimi Code 桌面版的会话列表里打开；手机上先在电脑上运行 kimi rc，再打开它给出的链接。',
+}
+
 // One headless CLI round behind runRound()'s contract. The first round starts a
 // session (Claude takes the ID we give it, Kimi reports its own), later rounds
 // resume it; an aborted signal ends the process tree.
@@ -111,7 +123,7 @@ export async function cliRound(run, { prompt, session = null, nexts, timeoutMs, 
   }
 }
 
-const base = id => ({ id, label: LABELS[id], prompt: PROMPTS[id] })
+const base = id => ({ id, label: LABELS[id], prompt: PROMPTS[id], resumeCommand: RESUME[id], takeoverHint: TAKEOVER_HINTS[id] })
 
 // The provider `settings.provider` names, checked: `problem` says why it cannot
 // run here. `directory` is the repository the sessions work in.
