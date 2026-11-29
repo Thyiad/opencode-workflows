@@ -22,7 +22,7 @@
 需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的失败兜底默认用你已经在用的 OpenCode 后台服务（通常是 OpenCode 桌面端运行的那个，2.1.4 或更高），也可以改用 Claude Code 或 Kimi Code，见下文「兜底会话」；连不上时照常运行，只是不自动处理。`run-gated-stages` 的安全评审仍然需要 Claude Code（2.1.259 或更高，已登录）。
 
 ```bash
-git clone git@gitee.com:Thyiad/opencode-workflows.git
+git clone git@github.com:Thyiad/opencode-workflows.git
 cd opencode-workflows
 npm link
 ```
@@ -234,11 +234,15 @@ auto-milestones --from 76 --to 80 --max 2 --fix-rounds 2
 
 ```ini
 # ~/.opencode-workflows/config.env（Windows：%USERPROFILE%\.opencode-workflows\config.env），和邮件配置是同一个文件
-FALLBACK_PROVIDER=opencode            # opencode | claude | kimi
-FALLBACK_MODEL=gogogo/claude-opus-5-5 # 以下三项只对 opencode 生效，可选
+# 用谁兜底：opencode | claude | kimi
+FALLBACK_PROVIDER=opencode
+# 以下三项只对 opencode 生效，可选
+FALLBACK_MODEL=gogogo/claude-opus-5-5
 FALLBACK_AGENT=build
 OPENCODE_SERVER=http://127.0.0.1:4096
 ```
+
+注释要单独写一行：值后面的 `#` 不算注释，会被当成值的一部分。
 
 不管谁兜底，规则都一样：只改允许的文件，不提交、不推送，不运行本工具的命令；轮次结束后由脚本检查范围外的改动和 HEAD（有提交就停下），修复后照旧重新评审、验收，由驱动脚本提交推送。区别在于：OpenCode 会话的权限由服务强制执行（改不了范围外的文件，跑不了 `git commit` 等），Claude 和 Kimi 只靠提示词和脚本事后的检查。启动时终端里打印用的是谁、从哪里定的。
 
