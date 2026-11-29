@@ -18,3 +18,5 @@
 - 实现和审查连续失败，兜底会话也没能修好。
 
 本机的环境问题（数据库地址写 `127.0.0.1` 而不是 `localhost` 等）写在 `.opencode/workflows.json` 的 `requiredEnv` 和 `machineNotes` 里，启动前先核对。
+
+不开 opencode 会话时，终端里的 `auto-milestones` 做同样的事：起草 plan 由无人值守的 AI 会话完成，检查、提交后运行 `refine-and-run --autopilot`，再做下一个。
