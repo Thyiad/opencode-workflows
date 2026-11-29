@@ -75,7 +75,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
 
 之后改了包里的区块正文，在各仓库执行 `opencode-workflows-init --apply --update-agents` 就能同步，只改 `AGENTS.md`，不动别的文件。执行完请检查 `git diff` 后自己提交，再按仓库情况填写 `.opencode/workflows.json` 的 `requiredEnv`、`protectedDocs` 和 `machineNotes`。
 
-接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run --autopilot`、评审不收敛时由兜底会话把卡住的点定成取舍（逐条记入 `refine-report.md`、邮件和最后的汇报）、完成后做下一个；遇到要等仓库外团队、要改已定的产品决定、要动线上服务器或密钥、安全上拿不准的情况会停下来问你。
+接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run --autopilot`、评审不收敛时由兜底会话把卡住的点定成取舍（逐条记入 `refine-report.md`、邮件和最后的汇报）、完成后做下一个；遇到要等仓库外团队、要改已定的产品决定、要动线上服务器或密钥、安全上拿不准的情况会停下来问你。不开 opencode 会话时，在终端里运行 `auto-milestones` 也是同样的流程，见「auto-milestones」。
 
 **手动步骤**（`init` 做的就是这些，想自己控制每一步时用）：
 
@@ -128,6 +128,9 @@ refine-plan ../OPOC/specs/01-foo             # 别的仓库里的 plan：在那�
 refine-and-run specs/35-foo                  # 评审 M35 的 plan，通过就提交并实现
 refine-and-run --only 35,36                  # 先评审 M35、M36 的 plan，都通过后再实现
 refine-and-run --from 35 --to 37 --dry-run   # 看每个里程碑要做什么
+
+auto-milestones --dry-run                    # 不开 opencode：起草下一个 plan、refine-and-run、再下一个
+auto-milestones --to 80 --max 2
 
 run-milestones --dry-run                     # 列出各里程碑的状态
 run-milestones-auto --only 35                # 实现 M35，失败时 Kimi 修复，结束发邮件
@@ -190,6 +193,24 @@ plan-editor 调用只读的 plan-reviewer 评审 plan，按意见修改，循环
 有 plan 需要你处理时，refine-plan 照常处理（兜底 agent 先处理，再发邮件、交出会话），其余 plan 照常评审、提交，但**一行代码都不写**，终端里打印接着跑的命令。实现失败时同样由 run-milestones-auto 处理。重跑同一条命令就接着做：已实现的跳过；`refine-report.md` 已提交、结论是通过、评审时记下的文档版本和现在一致的（之后改过的，提交了也算改过），不再评审；`STATUS` 已存在的直接交给 `run-milestones-auto`。`--skip-refine` 不评审直接实现。
 
 开始前检查：本仓库或跨仓库的目标仓库在 master/main 上、又没带 `--allow-main` 时直接拒绝，不会先在那里提交 plan；选中的规格目录和 `--also` 的文档以外有未提交的改动时也拒绝（否则评审完才被 `run-milestones` 拒绝），确认属于本次里程碑时加 `--allow-dirty`。plan 提交只包含评审过的文件（评审删掉的文档也一并提交删除），暂存区里别的内容原样留着。有「需人工决定」问题的通过报告，即使你手动提交了，也不算就绪，除非当时或现在带了 `--accept-decisions`。开始写代码前会再检查一遍所有要实现的 plan：本轮的评审改了共用文档、让之前的通过失效时，不写代码，重跑会重新评审。全部已实现但还有没推送的提交时，交给 `run-milestones-auto` 补推送。参数怎么分给两个命令见 `refine-and-run --help`。
+
+### auto-milestones
+
+不开 opencode 会话，在终端或定时任务里一个接一个推进里程碑（`/auto-milestones` 的命令行版）：
+
+```bash
+auto-milestones --dry-run              # 看下一步做什么
+auto-milestones                        # 一直做到没有后续里程碑，或者需要你
+auto-milestones --from 76 --to 80 --max 2 --fix-rounds 2
+```
+
+每一轮：
+
+1. 取 `specs/` 里（`--from`/`--to` 范围内）第一个还没实现的里程碑；都实现了，就让兜底 agent（默认 Kimi Code，`--fixer claude` 用 Claude Code）读 `AGENTS.md` 的「里程碑自动推进」和设计文档，起草下一个里程碑的 `specs/NN-*/plan.md`。命令行程序事后核对：答 `drafted` 时正好新建了一个里程碑目录、目录外没有改动、HEAD 没动、`plan.md` 不超过 `planSize.maxBytes`、有标题、「## 验收命令」能解析，都满足才提交（`docs(M76): 起草 plan：…`）。起草时定下的取舍写进 plan，并以 `tradeoffs` 回传、记入邮件；
+2. 运行 `refine-and-run --only NN --autopilot`（其余参数原样传过去）：评审、提交 plan、实现、审查、验收、提交并推送；
+3. 成功就做下一个。
+
+停下并发邮件的情况：会话答 `done`（设计文档里没有后续里程碑）、到了 `--to` 或做满 `--max`，退出码 0；下一个里程碑在 `autopilot.externalMilestones` 里，或会话答 `wait`（要等仓库外的团队），退出码 2，已有的 plan 不运行，刚起草的不提交；会话答 `give-up`（分不清下一个是什么、依赖没实现、设计文档相互矛盾、要定产品范围、服务器、密钥、安全或 `autopilot.stopFor` 的事），会话交给你（Kimi 在邮件里附 Remote Control 的手机链接，Claude 发完邮件后在终端里打开），退出码 1；`refine-and-run` 没完成（它自己已发邮件说明），退出码 1。开始前工作区有已跟踪文件的改动，或在 master/main 上又没带 `--allow-main`，直接拒绝。重跑同一条命令就接着做。
 
 ### 分层验证与最终验收
 
