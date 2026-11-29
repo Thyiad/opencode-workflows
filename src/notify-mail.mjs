@@ -8,8 +8,9 @@
 // (smtp.qq.com:465, AUTH LOGIN) needs is implemented: no STARTTLS, no
 // attachments, one text/plain UTF-8 body (base64).
 //
-// Settings live OUTSIDE every repository, in ~/.opencode-workflows/notify.env
-// (%USERPROFILE%\.opencode-workflows\notify.env on Windows), as KEY=VALUE lines:
+// Settings live OUTSIDE every repository, in the user configuration
+// ~/.opencode-workflows/config.env (user-config.mjs; the fallback reads its own
+// keys from the same file), as KEY=VALUE lines:
 //
 //   SMTP_HOST=smtp.qq.com        optional, default smtp.qq.com
 //   SMTP_PORT=465                optional, default 465 (implicit TLS)
@@ -18,6 +19,7 @@
 //   MAIL_TO=you@qq.com           optional, default SMTP_USER; several separated by commas
 //   MAIL_FROM_NAME=HARNESS       optional sender name, default opencode-workflows
 //
+// Without SMTP_USER and SMTP_PASS (or without the file) no mail is sent.
 // The file is parsed into a plain object and handed to sendMail(); it never
 // enters process.env, so no process the caller starts can read the password.
 // Errors never contain it either: they quote the server's replies only.
@@ -26,33 +28,22 @@
 //   opencode-workflows-mail --test --config <file>  # with another settings file
 //   opencode-workflows-mail --help                  # usage, incl. how to get the 授权码
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
-import { homedir, hostname } from 'node:os'
-import { join, resolve } from 'node:path'
+import { hostname } from 'node:os'
+import { resolve } from 'node:path'
 import { connect as tlsConnect } from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { isMain } from './config.mjs'
+import { USER_CONFIG_FILE, parseEnv, readUserConfig } from './user-config.mjs'
 
-export const DEFAULT_CONFIG_FILE = join(homedir(), '.opencode-workflows', 'notify.env')
+export { parseEnv }
+export const DEFAULT_CONFIG_FILE = USER_CONFIG_FILE
 
 const ADDRESS = /^[^\s<>@,;"]+@[^\s<>@,;"]+$/u
 
-// KEY=VALUE lines; blank lines and # comments are skipped, one pair of
-// surrounding quotes is removed. A malformed line is reported by number only,
-// because it may hold the password.
-export function parseEnv(text) {
-  const values = {}
-  text.replace(/^\uFEFF/u, '').split(/\r?\n/u).forEach((raw, index) => {
-    const line = raw.trim()
-    if (!line || line.startsWith('#')) return
-    const match = /^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/u.exec(line)
-    if (!match) throw new Error(`第 ${index + 1} 行不是 KEY=VALUE 格式`)
-    values[match[1]] = match[2].replace(/^(["'])(.*)\1$/u, '$2')
-  })
-  return values
-}
-
+// null when the settings hold no mail account at all: email is optional, and
+// the same file may hold only the fallback's settings.
 export function mailConfigFrom(values) {
+  if (!values.SMTP_USER && !values.SMTP_PASS) return null
   const missing = ['SMTP_USER', 'SMTP_PASS'].filter(key => !values[key])
   if (missing.length) throw new Error(`缺少 ${missing.join('、')}`)
   const port = Number(values.SMTP_PORT || 465)
@@ -64,11 +55,11 @@ export function mailConfigFrom(values) {
   return { host: values.SMTP_HOST || 'smtp.qq.com', port, user: values.SMTP_USER, pass: values.SMTP_PASS, from: values.SMTP_USER, fromName: values.MAIL_FROM_NAME || 'opencode-workflows', to }
 }
 
-// null when the file does not exist: email is optional.
+// null when the file does not exist or holds no mail account: email is optional.
 export function loadMailConfig(file = DEFAULT_CONFIG_FILE) {
-  if (!existsSync(file)) return null
+  const values = readUserConfig(file)
   try {
-    return mailConfigFrom(parseEnv(readFileSync(file, 'utf8')))
+    return mailConfigFrom(values)
   } catch (error) {
     throw new Error(`邮件配置 ${file} 有误：${error.message}`)
   }
@@ -205,7 +196,7 @@ export const USAGE = `用法：opencode-workflows-mail --test [--config <文件>
 
 按邮件配置发一封测试邮件，确认 run-milestones-auto、run-gated-stages、refine-plan 的邮件通知能用。
 
-邮件配置默认在 ${DEFAULT_CONFIG_FILE}（在所有仓库之外，不进 git），一行一个 KEY=VALUE：
+邮件配置在用户配置 ${DEFAULT_CONFIG_FILE} 里（在所有仓库之外，不进 git；兜底的设置也在这个文件里），一行一个 KEY=VALUE：
   SMTP_USER=<QQ 号>@qq.com      发件账号，也是发件人地址
   SMTP_PASS=<授权码>            QQ 邮箱的 SMTP 授权码，不是 QQ 密码
   MAIL_TO=<收件地址>            可选，默认同 SMTP_USER；多个用逗号分隔
@@ -230,7 +221,7 @@ async function main() {
   }
   if (!test) { process.stdout.write(USAGE); return }
   const config = loadMailConfig(file)
-  if (!config) throw new Error(`找不到邮件配置 ${file}，格式见 opencode-workflows-mail --help 或 opencode-workflows 的 README`)
+  if (!config) throw new Error(`${file} 里没有邮件配置（SMTP_USER、SMTP_PASS），格式见 opencode-workflows-mail --help 或 opencode-workflows 的 README`)
   await sendMail(config, {
     subject: '[opencode-workflows] 邮件通知测试',
     text: `这是一封测试邮件：opencode-workflows 的邮件通知已配置好。\n\n发件账号：${config.user}\n配置文件：${file}\n发送时间：${new Date().toLocaleString('zh-CN')}\n`,

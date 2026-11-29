@@ -23,13 +23,11 @@
 //     "autopilot": {                      // only used with --autopilot (off by default)
 //       "stopFor": ["…"],                 // topics the session must hand to the user instead of settling
 //       "externalMilestones": ["M76"]     // milestones that wait for someone else: autopilot stops before them
-//     },
-//     "fallback": {                       // the OpenCode fallback session (fallback.mjs)
-//       "model": "gogogo/claude-opus-5-5", // provider/model[#variant]; --fallback-model and
-//                                          // OPENCODE_WORKFLOWS_FALLBACK_MODEL take precedence
-//       "agent": "build"                  // optional; default: the server's default agent
 //     }
 //   }
+//
+// Who takes over a failure (and its model) is the user's, not the repository's:
+// ~/.opencode-workflows/config.env, see user-config.mjs.
 import { spawnSync } from 'node:child_process'
 import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { basename, join, resolve } from 'node:path'
@@ -65,13 +63,8 @@ export function loadConfig(repo) {
     || !Object.values(raw.requiredEnv).every(hint => typeof hint === 'string'))) problems.push('requiredEnv 必须是 { 变量名: 说明 }')
   for (const key of ['protectedDocs', 'machineNotes']) if (raw[key] !== undefined && !STRING_LIST(raw[key])) problems.push(`${key} 必须是字符串数组`)
   if (raw.pipelinesDir !== undefined && typeof raw.pipelinesDir !== 'string') problems.push('pipelinesDir 必须是字符串')
-  const fallback = raw.fallback ?? {}
-  if (fallback === null || typeof fallback !== 'object' || Array.isArray(fallback)) problems.push('fallback 必须是对象')
-  else {
-    if (fallback.model !== undefined && (typeof fallback.model !== 'string' || !MODEL_REF.test(fallback.model))) problems.push('fallback.model 必须写成 provider/model（可带 #variant）')
-    if (fallback.agent !== undefined && (typeof fallback.agent !== 'string' || fallback.agent.trim() === '')) problems.push('fallback.agent 必须是非空字符串')
-    const unknown = Object.keys(fallback).filter(key => key !== 'model' && key !== 'agent')
-    if (unknown.length) problems.push(`fallback 只认 model、agent（多出：${unknown.join('、')}）`)
+  if (raw.fallback !== undefined) {
+    problems.push('fallback 已不再按仓库配置：兜底用哪个、模型和 agent 都写在用户配置 ~/.opencode-workflows/config.env（FALLBACK_PROVIDER、FALLBACK_MODEL、FALLBACK_AGENT），请删掉这一项')
   }
   const planSize = raw.planSize ?? {}
   if (planSize === null || typeof planSize !== 'object' || Array.isArray(planSize)) problems.push('planSize 必须是对象')
@@ -101,7 +94,6 @@ export function loadConfig(repo) {
     protectedDocs: raw.protectedDocs ?? [],
     machineNotes: raw.machineNotes ?? [],
     pipelinesDir: join(repo, raw.pipelinesDir ?? join('scripts', 'pipelines')),
-    fallback: { model: fallback.model ?? null, agent: fallback.agent ?? null },
     planSize: sizes,
   }
 }

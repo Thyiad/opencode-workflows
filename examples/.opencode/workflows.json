@@ -11,8 +11,5 @@
   "autopilot": {
     "stopFor": [],
     "externalMilestones": []
-  },
-  "fallback": {
-    "model": "gogogo/claude-opus-5-5"
   }
 }

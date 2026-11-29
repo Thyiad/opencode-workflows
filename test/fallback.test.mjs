@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import test from 'node:test'
 import {
-  DEFAULT_FALLBACK_MODEL, SUMMARY_RULES, apiClient, connect, decisionSlot, fallbackSettings, handover, humanRules, modelProblem, parseModel,
-  prepareFallback, recordSession, runRound, sessionEnvironment, sessionLines, sessionTitle, stopSession, unattendedRules, validateDecision,
+  DEFAULT_FALLBACK_MODEL, FALLBACK_PROVIDERS, SUMMARY_RULES, apiClient, connect, decisionSlot, fallbackSettings, handover, humanRules, modelProblem, parseModel,
+  prepareFallback, providerId, recordSession, runRound, sessionEnvironment, sessionLines, sessionTitle, stopSession, unattendedRules, validateDecision,
 } from '../src/fallback.mjs'
 import { answerOf, startFakeOpenCode, writeAnswer, writeRegistration } from './fake-opencode-server.mjs'
 
@@ -45,28 +45,44 @@ async function setUp(onPrompt, options = {}) {
 
 // ---- settings ----------------------------------------------------------------
 
-test('the model: --fallback-model, then the environment, then workflows.json, then the default', () => {
-  const config = { fallback: { model: 'repo/model-a', agent: 'build' } }
+test('the model: --fallback-model, then the environment, then config.env, then the default', () => {
+  const user = { FALLBACK_MODEL: 'user/model-a', FALLBACK_AGENT: 'build' }
   const env = { OPENCODE_WORKFLOWS_FALLBACK_MODEL: 'env/model-b' }
-  assert.deepEqual(fallbackSettings({ flags: { model: 'flag/model-c#high' }, env, config }).model, { providerID: 'flag', id: 'model-c', variant: 'high' })
-  assert.equal(fallbackSettings({ flags: { model: 'flag/model-c' }, env, config }).modelSource, '--fallback-model')
-  assert.deepEqual(fallbackSettings({ env, config }).model, { providerID: 'env', id: 'model-b' })
-  assert.match(fallbackSettings({ env, config }).modelSource, /OPENCODE_WORKFLOWS_FALLBACK_MODEL/u)
-  assert.deepEqual(fallbackSettings({ env: {}, config }).model, { providerID: 'repo', id: 'model-a' })
-  assert.equal(fallbackSettings({ env: {}, config }).agent, 'build')
-  const defaults = fallbackSettings({ env: {}, config: {} })
+  assert.deepEqual(fallbackSettings({ flags: { model: 'flag/model-c#high' }, env, user }).model, { providerID: 'flag', id: 'model-c', variant: 'high' })
+  assert.equal(fallbackSettings({ flags: { model: 'flag/model-c' }, env, user }).modelSource, '--fallback-model')
+  assert.deepEqual(fallbackSettings({ env, user }).model, { providerID: 'env', id: 'model-b' })
+  assert.match(fallbackSettings({ env, user }).modelSource, /OPENCODE_WORKFLOWS_FALLBACK_MODEL/u)
+  assert.deepEqual(fallbackSettings({ env: {}, user }).model, { providerID: 'user', id: 'model-a' })
+  assert.equal(fallbackSettings({ env: {}, user }).modelSource, 'config.env 的 FALLBACK_MODEL')
+  assert.equal(fallbackSettings({ env: {}, user }).agent, 'build')
+  const defaults = fallbackSettings({ env: {}, user: {} })
   assert.deepEqual(defaults.model, { providerID: 'gogogo', id: 'claude-opus-5-5' })
   assert.equal(defaults.modelSource, '默认值')
+  assert.equal(defaults.agent, null)
   assert.equal(defaults.server, null)
   // A model id may hold slashes: the provider is the first part.
   assert.deepEqual(parseModel('openrouter/anthropic/claude'), { providerID: 'openrouter', id: 'anthropic/claude' })
   assert.throws(() => fallbackSettings({ flags: { model: 'no-provider' }, env: {} }), /provider\/model/u)
 })
 
-test('the service: --opencode-server, then OPENCODE_WORKFLOWS_SERVER, else the registered background service', () => {
+test('who falls back: --fallback-provider, then the environment, then config.env, else opencode', () => {
+  assert.deepEqual(FALLBACK_PROVIDERS, ['opencode', 'claude', 'kimi'])
+  const defaults = fallbackSettings({ env: {}, user: {} })
+  assert.deepEqual([defaults.provider, defaults.providerSource], ['opencode', '默认值'])
+  assert.deepEqual([fallbackSettings({ env: {}, user: { FALLBACK_PROVIDER: ' Kimi ' } }).provider], ['kimi'])
+  assert.equal(fallbackSettings({ env: { OPENCODE_WORKFLOWS_FIXER: 'claude' }, user: { FALLBACK_PROVIDER: 'kimi' } }).provider, 'claude', 'the kimi branch\'s variable still works')
+  assert.equal(fallbackSettings({ env: { OPENCODE_WORKFLOWS_FALLBACK_PROVIDER: 'kimi', OPENCODE_WORKFLOWS_FIXER: 'claude' } }).provider, 'kimi')
+  const flagged = fallbackSettings({ flags: { provider: 'claude' }, env: { OPENCODE_WORKFLOWS_FALLBACK_PROVIDER: 'kimi' } })
+  assert.deepEqual([flagged.provider, flagged.providerSource], ['claude', '--fallback-provider'])
+  assert.throws(() => fallbackSettings({ env: {}, user: { FALLBACK_PROVIDER: 'codex' } }), /config\.env 的 FALLBACK_PROVIDER：兜底只能是 opencode、claude、kimi（收到：codex）/u)
+  assert.equal(providerId('OpenCode'), 'opencode')
+})
+
+test('the service: --opencode-server, then OPENCODE_WORKFLOWS_SERVER, then config.env, else the registered background service', () => {
   const env = { OPENCODE_WORKFLOWS_SERVER: 'http://127.0.0.1:2' }
   assert.deepEqual(fallbackSettings({ flags: { server: 'http://127.0.0.1:1' }, env }).server, { url: 'http://127.0.0.1:1', source: '--opencode-server' })
   assert.match(fallbackSettings({ env }).server.source, /OPENCODE_WORKFLOWS_SERVER/u)
+  assert.deepEqual(fallbackSettings({ env: {}, user: { OPENCODE_SERVER: 'http://127.0.0.1:3' } }).server, { url: 'http://127.0.0.1:3', source: 'config.env 的 OPENCODE_SERVER' })
   assert.equal(fallbackSettings({ env: {} }).server, null)
 })
 

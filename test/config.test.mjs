@@ -55,18 +55,11 @@ test('settings: defaults without a file, values and validation with one', () => 
     writeFileSync(join(repo, '.opencode/workflows.json'), '{ nope')
     assert.throws(() => loadConfig(repo), /不是合法的 JSON/u)
 
-    // The fallback session's model and agent; the model is checked for its shape only here.
-    assert.deepEqual(defaults.fallback, { model: null, agent: null })
-    writeFileSync(join(repo, '.opencode/workflows.json'), JSON.stringify({ fallback: { model: 'gogogo/claude-opus-5-5', agent: 'build' } }))
-    assert.deepEqual(loadConfig(repo).fallback, { model: 'gogogo/claude-opus-5-5', agent: 'build' })
-    for (const [fallback, message] of [
-      [{ model: 'claude-opus-5-5' }, /fallback\.model 必须写成 provider\/model/u],
-      [{ agent: '' }, /fallback\.agent 必须是非空字符串/u],
-      [{ server: 'http://x' }, /fallback 只认 model、agent（多出：server）/u],
-      ['gogogo/x', /fallback 必须是对象/u],
-    ]) {
+    // The fallback is the user's (config.env), never the repository's: an old entry is refused with where it went.
+    assert.equal('fallback' in defaults, false)
+    for (const fallback of [{ model: 'gogogo/claude-opus-5-5', agent: 'build' }, {}]) {
       writeFileSync(join(repo, '.opencode/workflows.json'), JSON.stringify({ fallback }))
-      assert.throws(() => loadConfig(repo), message)
+      assert.throws(() => loadConfig(repo), /fallback 已不再按仓库配置[\s\S]*config\.env（FALLBACK_PROVIDER、FALLBACK_MODEL、FALLBACK_AGENT）/u)
     }
   } finally {
     rmSync(repo, { recursive: true, force: true })

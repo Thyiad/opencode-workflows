@@ -1,10 +1,8 @@
 // Headless Claude Code: find the CLI, run one `claude -p` round with a
 // structured answer, and hand a session over to the user with Remote Control.
-// run-gated-stages.mjs's security review still finds and checks the CLI here
-// (resolveClaudeBin, claudeVersionSupported). The failure fallback of
-// refine-plan.mjs and run-milestones-auto.mjs moved to an OpenCode session
-// (fallback.mjs); the round and handover helpers below are kept unchanged for
-// whoever imports them.
+// It is one of the fallbacks the unattended commands can hand a failure to
+// (FALLBACK_PROVIDER=claude, see fallback-provider.mjs); run-gated-stages.mjs's
+// security review always uses it.
 //
 // Claude: the `claude` CLI, Claude Code 2.1.259 or later (--permission-prompts),
 // logged in; handing over needs a claude.ai subscription login (Remote Control
@@ -30,6 +28,16 @@ export function decisionSchema(nexts) {
       summary: { type: 'string', description: '分析与处理经过（简体中文）' },
       actionsTaken: { type: 'array', items: { type: 'string' }, description: '已经做了什么，每项一句（简体中文）' },
       userActions: { type: 'array', items: { type: 'string' }, description: '需要用户做什么，每项一句（简体中文）；不需要时为空数组' },
+      tradeoffs: {
+        type: 'array',
+        description: '只在 --autopilot 时回答：每个你替用户定下的取舍一项（简体中文）；没有时为空数组',
+        items: {
+          type: 'object',
+          properties: { point: { type: 'string' }, choice: { type: 'string' }, reason: { type: 'string' } },
+          required: ['point', 'choice', 'reason'],
+          additionalProperties: false,
+        },
+      },
     },
     required: ['next', 'rootCause', 'summary', 'actionsTaken', 'userActions'],
     additionalProperties: false,
@@ -40,6 +48,10 @@ export function validateDecision(value, nexts) {
   if (!value || typeof value !== 'object') return '没有 structured_output'
   if (!nexts.includes(value.next)) return `next 不是 ${nexts.join(' / ')} 之一`
   for (const key of ['rootCause', 'summary']) if (typeof value[key] !== 'string' || !value[key].trim()) return `${key} 为空`
+  if (value.tradeoffs !== undefined) {
+    const bad = !Array.isArray(value.tradeoffs) || value.tradeoffs.some(item => !item || typeof item !== 'object' || ['point', 'choice', 'reason'].some(key => typeof item[key] !== 'string' || !item[key].trim()))
+    if (bad) return 'tradeoffs 不是 { point, choice, reason } 数组'
+  }
   for (const key of ['actionsTaken', 'userActions']) {
     if (!Array.isArray(value[key]) || value[key].some(item => typeof item !== 'string')) return `${key} 不是字符串数组`
   }

@@ -49,6 +49,13 @@ import { formatDuration } from './run-milestones.mjs'
 export const DEFAULT_FALLBACK_MODEL = 'gogogo/claude-opus-5-5'
 export const MODEL_ENV = 'OPENCODE_WORKFLOWS_FALLBACK_MODEL'
 export const SERVER_ENV = 'OPENCODE_WORKFLOWS_SERVER'
+export const PROVIDER_ENV = 'OPENCODE_WORKFLOWS_FALLBACK_PROVIDER'
+// The kimi branch's old name of the same variable.
+export const LEGACY_PROVIDER_ENV = 'OPENCODE_WORKFLOWS_FIXER'
+// Who takes over a failure: this OpenCode service's session, or a headless
+// Claude Code or Kimi Code round (fallback-provider.mjs).
+export const FALLBACK_PROVIDERS = ['opencode', 'claude', 'kimi']
+export const DEFAULT_FALLBACK_PROVIDER = 'opencode'
 // The variables the opencode CLI reads for the password of an explicit --server.
 export const PASSWORD_ENVS = ['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD']
 // Every API route used here exists in 2.1.4 and 2.2.7 (checked against both
@@ -67,20 +74,39 @@ export function parseModel(text) {
 
 export const modelLabel = model => `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ''}`
 
-// The model, the service and the agent, each with where it came from.
-// `flags` are the command line's { model, server }; `config` is loadConfig()'s.
-export function fallbackSettings({ flags = {}, env = process.env, config = {} } = {}) {
+export function providerId(value, source = '兜底') {
+  const id = String(value ?? '').trim().toLowerCase()
+  if (!FALLBACK_PROVIDERS.includes(id)) throw new Error(`${source}只能是 ${FALLBACK_PROVIDERS.join('、')}（收到：${value}）`)
+  return id
+}
+
+// Who falls back, and for OpenCode the model, the service and the agent, each
+// with where it came from. `flags` are the command line's { provider, model,
+// server }; `user` is the user configuration (readUserConfig(), config.env).
+// Nothing comes from the repository: which agent takes over is the user's
+// machine and account, not the project's.
+export function fallbackSettings({ flags = {}, env = process.env, user = {} } = {}) {
   const pick = candidates => candidates.find(([value]) => typeof value === 'string' && value.trim() !== '') ?? [null, null]
+  const [providerText, providerSource] = pick([
+    [flags.provider, '--fallback-provider'],
+    [env[PROVIDER_ENV], `环境变量 ${PROVIDER_ENV}`],
+    [env[LEGACY_PROVIDER_ENV], `环境变量 ${LEGACY_PROVIDER_ENV}`],
+    [user.FALLBACK_PROVIDER, 'config.env 的 FALLBACK_PROVIDER'],
+    [DEFAULT_FALLBACK_PROVIDER, '默认值'],
+  ])
   const [modelText, modelSource] = pick([
     [flags.model, '--fallback-model'],
     [env[MODEL_ENV], `环境变量 ${MODEL_ENV}`],
-    [config.fallback?.model, '.opencode/workflows.json 的 fallback.model'],
+    [user.FALLBACK_MODEL, 'config.env 的 FALLBACK_MODEL'],
     [DEFAULT_FALLBACK_MODEL, '默认值'],
   ])
-  const [url, serverSource] = pick([[flags.server, '--opencode-server'], [env[SERVER_ENV], `环境变量 ${SERVER_ENV}`]])
+  const [url, serverSource] = pick([
+    [flags.server, '--opencode-server'], [env[SERVER_ENV], `环境变量 ${SERVER_ENV}`], [user.OPENCODE_SERVER, 'config.env 的 OPENCODE_SERVER'],
+  ])
   return {
+    provider: providerId(providerText, `${providerSource}：兜底`), providerSource,
     model: parseModel(modelText), modelSource,
-    agent: config.fallback?.agent ?? null,
+    agent: user.FALLBACK_AGENT?.trim() || null,
     server: url ? { url: url.trim(), source: serverSource } : null,
   }
 }

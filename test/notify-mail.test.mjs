@@ -4,7 +4,8 @@ import { connect, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { buildMessage, dotStuff, encodeHeaderText, loadMailConfig, parseEnv, sendMail } from '../src/notify-mail.mjs'
+import { DEFAULT_CONFIG_FILE, buildMessage, dotStuff, encodeHeaderText, loadMailConfig, parseEnv, sendMail } from '../src/notify-mail.mjs'
+import { USER_CONFIG_FILE, readUserConfig } from '../src/user-config.mjs'
 
 const decodeWords = header => header.replace(/\r\n /gu, '')
   .replace(/=\?UTF-8\?B\?([^?]+)\?=/gu, (_, data) => Buffer.from(data, 'base64').toString('utf8'))
@@ -177,6 +178,25 @@ test('the settings file is optional, parsed without echoing values, and validate
     writeFileSync(file, 'SMTP_USER=robot@example.test\nSMTP_PASS=x\nMAIL_TO=a@b.test\r\nBcc: c@d.test\n')
     assert.throws(() => loadMailConfig(file), /第 4 行/u)
     assert.deepEqual(parseEnv('A=1\n\n# c\nB = \'two words\'\n'), { A: '1', B: 'two words' })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('one config.env for mail and fallback: without a mail account no mail, and no error', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'notify-mail-'))
+  try {
+    assert.equal(DEFAULT_CONFIG_FILE, USER_CONFIG_FILE)
+    assert.match(USER_CONFIG_FILE, /[\\/]\.opencode-workflows[\\/]config\.env$/u)
+    assert.deepEqual(readUserConfig(join(dir, 'missing.env')), {})
+    const file = join(dir, 'config.env')
+    writeFileSync(file, 'FALLBACK_PROVIDER=claude\n')
+    assert.equal(loadMailConfig(file), null, 'only fallback settings: mail is off, not broken')
+    assert.deepEqual(readUserConfig(file), { FALLBACK_PROVIDER: 'claude' })
+    writeFileSync(file, 'SMTP_PASS=x\nFALLBACK_PROVIDER=kimi\n')
+    assert.throws(() => loadMailConfig(file), /缺少 SMTP_USER/u, 'half a mail account is a mistake')
+    writeFileSync(file, 'SMTP_USER=robot@example.test\nSMTP_PASS=x\nFALLBACK_MODEL=p/m\n')
+    assert.equal(loadMailConfig(file).user, 'robot@example.test', 'the fallback keys do not disturb the mail')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
