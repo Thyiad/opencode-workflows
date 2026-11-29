@@ -95,6 +95,7 @@ import { fileURLToPath } from 'node:url'
 import { fixerFor, fixerId } from './fixer.mjs'
 import { DEFAULT_PLAN_SIZE, isMain, loadConfig, repoRootOf } from './config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
+import { tradeoffLines, tradeoffReportSection, tradeoffsOf } from './tradeoffs.mjs'
 import {
   MILESTONE_NUMBER, MIN_OPENCODE_VERSION, acceptanceCommands, agentModels, crossRepoTarget, expandCommand, formatDuration, installInterruptHandler, listMilestones,
   milestoneTitle, opencodeVersionSupported, parseNumberSpec, readProcessTable, run, selectMilestones, splitFrontmatter, stoppedNote, trackRoot, windowsShellCommand,
@@ -1128,25 +1129,8 @@ export function followUpPrompt(context) {
   ].join('\n')
 }
 
-// Every trade-off the session settled under --autopilot, in round order.
-export const tradeoffsOf = rounds => rounds.flatMap(round => (round.decision?.tradeoffs ?? []).map(item => ({ ...item, round: round.number })))
-
-// The 自动定的取舍 section of the report and the mail: empty without trade-offs.
-export function tradeoffLines(tradeoffs) {
-  if (!tradeoffs?.length) return []
-  return [
-    '自动定的取舍（--autopilot：兜底 agent替你定的，请过目；不同意就改 plan 后重新评审）：',
-    ...tradeoffs.flatMap((item, index) => [`  ${index + 1}. 卡住的点：${item.point}`, `     定下的取舍：${item.choice}`, `     理由：${item.reason}`]),
-    '',
-  ]
-}
-
-// The same trade-offs as a section of refine-report.md.
-export function tradeoffReportSection(tradeoffs) {
-  if (!tradeoffs?.length) return ''
-  return ['', '## 自动定的取舍', '', '`--autopilot`：兜底 agent替你定了下面这些取舍，已经写进文档；请过目，不同意就改文档后重新评审。', '',
-    ...tradeoffs.flatMap((item, index) => [`${index + 1}. **卡住的点**：${item.point}`, `   - 定下的取舍：${item.choice}`, `   - 理由：${item.reason}`, `   - 第 ${item.round} 轮兜底 agent`]), ''].join('\n')
-}
+// The trade-offs live in tradeoffs.mjs (run-milestones-auto uses them too); the old import path keeps working.
+export { tradeoffLines, tradeoffReportSection, tradeoffsOf }
 
 export function claudeRoundLines(rounds) {
   const lines = []

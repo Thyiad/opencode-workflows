@@ -66,6 +66,8 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 只给 refine-plan：--max-rounds、--max-total-rounds、--max-growth、--also、--accept-decisions、--autopilot、--fresh（只对这一次生效，接着跑的命令里不带）
 --autopilot（默认关闭）：评审不收敛或有「需人工决定」的问题时，让兜底 agent把卡住的点定成取舍，写进 plan，并记入 refine-report.md 和邮件的「自动定的取舍」；
   .opencode/workflows.json 的 autopilot.stopFor 里的主题、autopilot.externalMilestones 里的里程碑仍然交给你。继续命令里会带着它。
+  写代码阶段同样生效（也传给 run-milestones-auto）：实现失败时兜底 agent 把取舍写进里程碑目录的 NOTES.md 并记入邮件；
+  改服务器、碰密钥和线上数据、需求相悖、安全拿不准的仍然交给你。
 两边都给：--fixer、--fix-rounds、--claude-timeout-minutes、--notify-config、--no-handover、
           --agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
@@ -105,7 +107,7 @@ export function parseArgs(argv, cwd = process.cwd()) {
       const pair = (REFINE_ONLY.get(arg) ?? SHARED.get(arg)) ? [arg, value()] : [arg]
       if (arg === '--notify-config') { options.notifyConfig = resolve(cwd, pair[1]); pair[1] = options.notifyConfig }
       if (arg === '--accept-decisions') options.acceptDecisions = true
-      if (arg === '--autopilot') options.autopilot = true
+      if (arg === '--autopilot') { options.autopilot = true; options.autoArgs.push(arg) }
       options.refineArgs.push(...pair)
       if (SHARED.has(arg)) options.autoArgs.push(...pair)
       if (!ONCE.has(arg)) options.passArgs.push(...pair)
