@@ -25,7 +25,7 @@
   a { color: inherit; text-underline-offset: .2em; }
   a:hover { text-decoration-thickness: 3px; }
   :focus-visible { outline: 3px solid #F2A65A; outline-offset: 5px; }
-  #commands th, #commands td { padding: 22px 28px; }
+  #commands th, #commands td { padding: 13px 28px; }
   #commands td:first-child { font-family: 'JetBrains Mono', 'Courier New', monospace; font-size: 26px; }
   #notes { position: fixed; left: 0; right: 0; bottom: 52px; max-height: 30vh; overflow: auto; padding: 16px 24px; background: #0B1422; color: #E6EAF0; font: 16px/1.6 'Noto Sans SC', sans-serif; display: none; }
   #notes.show { display: block; }
@@ -53,8 +53,8 @@
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:32px;color:#F2A65A;letter-spacing:2px">$ refine-and-run --from 35 --to 37</p>
 <h1 style="font-size:132px;font-weight:900;line-height:1.05;letter-spacing:-2px">opencode-workflows</h1>
 <p style="font-size:52px;font-weight:500;line-height:1.35;color:#F4F2EC;width:1400px">让 AI 无人值守地完成<br>「完善 plan → 实现 → 审查 → 验收 → 提交」</p>
-<p style="font-size:28px;color:#A9B4C6">六个全局命令 · 零依赖 Node.js · 适用于任何接入了这套流程的仓库</p>
-<aside>开场：这是一组命令行工具，把 opencode 的 agent 编排成一条可以过夜跑完的开发流水线。一句话：你写 plan，它负责把 plan 变成经过审查和验收的提交。</aside>
+<p style="font-size:28px;color:#A9B4C6">八个全局命令，从 master 安装。兜底可选 OpenCode、Claude Code 或 Kimi Code。</p>
+<aside>已有 plan 可以直接交给 refine-and-run。只有设计文档时，auto-milestones 可以先起草下一个里程碑的 plan。三个旧分支的兜底方式现在都在 master，用同一套命令。</aside>
 </section>
 <section class="slide" id="why" data-transition="fade" style="background:#F6F5F0;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:56px">
 <div style="display:flex;flex-direction:column;gap:16px">
@@ -104,28 +104,30 @@
 <div style="background:#0F1B2D;padding:32px;border-radius:16px;color:#F4F2EC">
 <p style="font-size:26px;color:#F2A65A">03 · run-milestones-auto</p>
 <h3 style="font-size:36px;margin:16px 0">实现、审查、验收并推送</h3>
-<p style="font-size:28px;color:#BFC8D6">内部运行 run-milestones，失败时交给 OpenCode 兜底会话修复</p>
+<p style="font-size:28px;color:#BFC8D6">内部运行 run-milestones，失败时由选定的兜底会话尝试修复</p>
 </div>
 </div>
 </div>
 <p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">分阶段执行：</b>run-gated-stages 按流水线调用 run-milestones-auto，在配置的阶段之间加安全评审。</p>
 <p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">结果通知：</b>配置邮件后，评审与自动执行入口发送结果，失败时说明根因和接续步骤。</p>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 03</p>
-<aside>总览有两种入口：refine-and-run 先用 refine-plan 评审全部 plan 并提交，再交给 run-milestones-auto 实现。run-milestones-auto 内部调用 run-milestones，失败才交给 OpenCode 兜底会话修复。run-gated-stages 则按流水线分阶段调用 run-milestones-auto，并在配置了安全门的阶段后评审。邮件需要先配置；普通 run-milestones 不负责发邮件。</aside>
+<aside>图中是已有 plan 的流程。要连续推进多个里程碑，可用 auto-milestones。它优先处理未完成的里程碑，缺 plan 时按设计文档起草，通过检查后提交草稿，再逐个运行 refine-and-run --autopilot。邮件需要先配置，普通 run-milestones 不发邮件。</aside>
 </section>
 <section class="slide" id="commands" data-transition="fade" style="background:#f6f5f0">
   <p id="e1-1enlbrn" style="position:absolute; bottom:64px; left:128px; width:1664px; font-family:'Noto Sans SC', Arial, sans-serif; font-size:24px; color:#7a8291">opencode-workflows · 04</p>
   <div id="p218ab6efebb6r0-53e3d5c1" style="position:absolute; top:128px; left:128px; width:1664px; height:138px; display:flex; flex-direction:column; gap:16px">
-    <p style="font-family:'Noto Sans SC', Arial, sans-serif; font-size:28px; font-weight:700; letter-spacing:2px; color:#b5541a">六个命令</p>
-    <h2 style="font-family:'Noto Sans SC', Arial, sans-serif; font-size:72px; font-weight:700; line-height:1.15; color:#14213d">一层包一层，各管一件事</h2>
+    <p style="font-family:'Noto Sans SC', Arial, sans-serif; font-size:28px; font-weight:700; letter-spacing:2px; color:#b5541a">命令速查</p>
+    <h2 style="font-family:'Noto Sans SC', Arial, sans-serif; font-size:72px; font-weight:700; line-height:1.15; color:#14213d">八个全局命令</h2>
   </div>
   <table id="p218ab6efebb6r1-53e3d5c1" style="position:absolute; top:326.9px; left:50%; width:1664px; font-family:'Noto Sans SC', Arial, sans-serif; font-size:28px; color:#14213d; border-radius:16px; transform:translateX(-50%)">
     <tr style="background:#e9e5da"><th style="width:34%">命令</th><th style="width:66%">做什么</th></tr>
     <tr style="background:#fffefa"><td>refine-plan</td><td>自动评审、修改一份 plan，需要你时先让兜底会话处理</td></tr>
     <tr style="background:#fffefa"><td>run-milestones</td><td>按编号跑 specs/NN-*/plan.md：实现 → 独立审查 → 自己验收 → 提交</td></tr>
-    <tr style="background:#fffefa"><td>run-milestones-auto</td><td>包一层：跑完发邮件，失败时先让 OpenCode 兜底会话分析修复</td></tr>
+    <tr style="background:#fffefa"><td>run-milestones-auto</td><td>执行里程碑，失败时尝试修复，配置邮件后发送结果</td></tr>
     <tr style="background:#fff4e8"><td>refine-and-run</td><td>先评审并提交全部 plan，都通过后再 run-milestones-auto</td></tr>
+    <tr style="background:#fffefa"><td>auto-milestones</td><td>逐个推进里程碑，缺 plan 时先按设计文档起草</td></tr>
     <tr style="background:#fffefa"><td>run-gated-stages</td><td>按流水线文件分阶段跑，阶段之间做安全评审和收尾检查</td></tr>
+    <tr style="background:#fffefa"><td>opencode-workflows-init</td><td>预览目标仓库的接入改动，加 --apply 写入</td></tr>
     <tr style="background:#fffefa"><td>opencode-workflows-mail</td><td>发一封测试邮件，确认通知配好了</td></tr>
   </table>
   <aside>refine-and-run 依次调 refine-plan 和 run-milestones-auto；run-gated-stages 调 run-milestones-auto，run-milestones-auto 调 run-milestones。每个命令都有 --help，完整行为写在 src/ 下各文件开头的注释里。npm link 一次，全局可用。</aside>
@@ -140,19 +142,19 @@
 <div style="display:flex;flex-direction:row;align-items:center;gap:24px">
 <div style="flex:1;display:flex;flex-direction:column;gap:8px;background:#FFFEFA;padding:32px;border:1px solid #E2DED3;border-radius:16px">
 <h3 style="font-size:32px;font-weight:700">plan-editor</h3>
-<p style="font-size:24px;color:#4A5568">DeepSeek · 负责修改</p>
+<p style="font-size:24px;color:#4A5568">按评审意见修改 plan</p>
 </div>
 <svg class="conn" width="72" height="24" viewBox="0 0 72 24" style="flex:none" fill="none" stroke="#B5541A" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="2" y1="12" x2="70" y2="12"/><path d="M70 12 L58 4 M70 12 L58 20"/><path d="M2 12 L14 4 M2 12 L14 20"/></svg>
 <div style="flex:1;display:flex;flex-direction:column;gap:8px;background:#FFFEFA;padding:32px;border:1px solid #E2DED3;border-radius:16px">
 <h3 style="font-size:32px;font-weight:700">plan-reviewer</h3>
-<p style="font-size:24px;color:#4A5568">GPT · 只读评审</p>
+<p style="font-size:24px;color:#4A5568">只读评审，指出阻塞问题</p>
 </div>
 </div>
 <ul style="font-size:28px;line-height:1.55;color:#4A5568">
 <li>循环到评审通过，或达到 --max-rounds 上限</li>
 <li>涉及设计决定的问题不改，标成「需人工决定」</li>
 <li>默认只改 plan.md，其他文档要用 --also 指明</li>
-<li>GPT 不可用时自动换 Claude 评审</li>
+<li>plan-reviewer 和代码 reviewer 共用本机的评审模型</li>
 </ul>
 </div>
 <div style="display:flex;flex-direction:column;gap:20px;background:#0F1B2D;color:#F4F2EC;padding:40px;border-radius:16px">
@@ -181,7 +183,7 @@
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;background:#FFFEFA;padding:36px;border:1px solid #E2DED3;border-top:6px solid #2F6DB5;border-radius:12px">
 <h3 style="font-size:34px;font-weight:700">要你决定的</h3>
-<p style="font-size:26px;line-height:1.5;color:#4A5568">不替你拍板：每个问题整理成选项和推荐，写进邮件</p>
+<p style="font-size:26px;line-height:1.5;color:#4A5568">把选项和建议列给你。已有的产品决定需要变更时，即使开启 --autopilot 也会停下。</p>
 </div>
 <div style="display:flex;flex-direction:column;gap:12px;background:#FFFEFA;padding:36px;border:1px solid #E2DED3;border-top:6px solid #B5541A;border-radius:12px">
 <h3 style="font-size:34px;font-weight:700">越界的</h3>
@@ -191,18 +193,18 @@
 <div style="display:flex;flex-direction:row;gap:48px;align-items:start">
 <div style="flex:1;display:flex;flex-direction:column;gap:12px">
 <p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">触发：</b>运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题。</p>
-<p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">接手：</b>会话停下并整理待决事项，在已配对的手机或电脑上打开同一个会话；做完决定后带 --accept-decisions 重跑。</p>
+<p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">人工接手</b>　按通知里的方式打开对应会话，把决定写进 plan，再带 --accept-decisions 重跑。</p>
 </div>
 <table style="width:560px;font-size:26px;color:#14213D;font-family:'JetBrains Mono', 'Noto Sans SC', monospace">
 <tr style="background:#E9E5DA"><th style="width:28%;text-align:left">退出码</th><th style="width:72%;text-align:left">含义</th></tr>
 <tr style="background:#FFFEFA"><td>0</td><td>通过</td></tr>
 <tr style="background:#FFFEFA"><td>4</td><td>通过，但要你决定</td></tr>
-<tr style="background:#FFFEFA"><td>3</td><td>达到上限仍有阻塞</td></tr>
+<tr style="background:#FFFEFA"><td>3</td><td>评审未解决或不收敛</td></tr>
 <tr style="background:#FFFEFA"><td>1</td><td>运行失败</td></tr>
 </table>
 </div>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 06</p>
-<aside>--fix-rounds 控制兜底会话处理几轮，默认 1，0 不处理。兜底会话只能改范围内的文档，重新评审时评审员也会复核它的修改。处理过时，refine-report.md 末尾多一节「无人值守兜底会话的处理」。批量时每个规格各自处理，汇总邮件列出每个要接管的会话。连不上 OpenCode 服务也照常运行，只是不自动处理。</aside>
+<aside>refine-plan 默认尝试一轮兜底，--fix-rounds 0 可关闭。默认模式下，评审反复不收敛会交给你处理。启用 --autopilot 后，兜底会话可在既定目标和验收范围内定取舍，逐条写入 refine-report.md。外部依赖、已定的产品决定和安全疑问仍交给你。批量评审时，汇总邮件列出需要接手的会话。</aside>
 </section>
 <section class="slide" id="milestones" data-transition="fade" style="background:#F6F5F0;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:56px">
 <div style="display:flex;flex-direction:column;gap:16px">
@@ -233,7 +235,7 @@
 </div>
 <p style="font-size:28px;line-height:1.5;color:#4A5568">agent 只能读、改、跑白名单里的命令；<b style="color:#14213D">提交和推送只由脚本做</b>。中断后用 --resume 接着做，或 --review 直接进审查。</p>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 07</p>
-<aside>规格目录 specs/NN-名字/plan.md，第一个 # 标题是名称，必须有 ## 验收命令 代码块。实现用 DeepSeek，审查用 GPT，GPT 不可用时换 Claude。也支持跨仓库占位：plan.md 里写 milestone-repo 和 milestone-spec，到这个编号时切到另一个仓库去实现。</aside>
+<aside>规格在 specs/NN-名字/plan.md，第一个一级标题是名称，「## 验收命令」下列出命令。模板用 DeepSeek 实现。reviewer 和 plan-reviewer 共用 ~/.config/opencode/review-model 指定的模型。实现和审查先跑受影响的检查，驱动脚本在提交前跑完整验收。跨仓库规格可用 milestone-repo 和 milestone-spec 指向目标。</aside>
 </section>
 <section class="slide" id="watchdog" data-transition="fade" style="background:#EDEAE1;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:64px">
 <div style="display:flex;flex-direction:column;gap:16px">
@@ -264,7 +266,8 @@
 <section class="slide" id="auto" data-transition="fade" style="background:#F6F5F0;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:56px">
 <div style="display:flex;flex-direction:column;gap:16px">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:28px;font-weight:600;color:#B5541A">run-milestones-auto</p>
-<h2 style="font-size:72px;font-weight:700;line-height:1.15">失败了，先让 OpenCode 兜底会话修一遍</h2>
+<h2 style="font-size:72px;font-weight:700;line-height:1.15">实现失败后，谁来修、怎么继续？</h2>
+<p style="font-size:30px;color:#4A5568">默认由 OpenCode 兜底。选用 Claude Code 或 Kimi Code 时，修复后也要经过同一套审查与验收。</p>
 </div>
 <div style="display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:24px">
 <div style="display:flex;flex-direction:column;gap:12px;background:#FFFEFA;padding:32px;border:1px solid #E2DED3;border-top:6px solid #2F6DB5;border-radius:12px">
@@ -291,11 +294,11 @@
 </div>
 <div style="display:flex;flex-direction:row;gap:20px;align-items:start">
 <svg width="44" height="44" viewBox="0 0 24 24" style="flex:none" fill="none" stroke="#14213D" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1"/><path d="M16 4a4 4 0 0 1 0 8"/><path d="M22 21v-1a6 6 0 0 0-4-5.6"/></svg>
-<p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">没修好可接手：</b>会话停下、整理待决事项，在已配对的手机或电脑上打开同一个会话继续</p>
+<p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">需要你时</b>　通知里会给出会话 ID、该工具的接手方式，以及处理好后要重跑的命令。</p>
 </div>
 </div>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 09</p>
-<aside>同一套兜底会话和接管也用在 refine-plan 上。兜底会话在你已配对的 OpenCode 服务上，模型单独配置（默认 gogogo/claude-opus-5-5）。每个里程碑最多 --fix-rounds 轮（默认 2），后一轮续用同一个会话。兜底会话从不提交或推送；如果那一轮里工作区变了，accept 会被降级成 review，保证没有未经审查的改动进入提交。超时或中断时只取消这个会话的执行并确认已停止。</aside>
+<aside>run-milestones-auto 的 --fix-rounds 默认是 2，同一里程碑的后续轮次沿用已有会话。OpenCode 可在桌面端或已配对的手机上接手。Claude Code 在项目目录运行 claude --resume &lt;会话 ID&gt;，Kimi Code 运行 kimi -r &lt;会话 ID&gt;。会话 ID 见通知，手机接手可使用各自的 Remote Control。如果本轮修改了工作区，即使兜底会话返回 accept，脚本也会要求复审。</aside>
 </section>
 <section class="slide" id="refinerun" data-transition="fade" style="background:#F6F5F0;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:56px">
 <div style="display:flex;flex-direction:column;gap:16px">
@@ -324,7 +327,7 @@
 <div style="display:grid;grid-template-columns:1fr 1fr;gap:24px 48px">
 <p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">有 plan 需要你：</b>其余照常评审、提交，但一行代码都不写</p>
 <p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">重跑接着做：</b>已实现的跳过，已通过且没改过的 plan 不再评审</p>
-<p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">开始前就拒绝：</b>在 master/main 上，或范围外有未提交改动</p>
+<p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">目标仓库检查</b>　默认在功能分支运行。目标在 master/main 上，或范围外有未提交改动时，脚本会停下。</p>
 <p style="font-size:28px;line-height:1.5;color:#4A5568"><b style="color:#14213D">写代码前再查：</b>共用文档被改、之前的通过失效时停下</p>
 </div>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 10</p>
@@ -354,7 +357,7 @@
 <p style="font-size:26px;line-height:1.5;color:#4A5568">新的 Claude 会话、不知道之前修了什么，直到新一轮不再发现 high / medium 问题</p>
 </div>
 </div>
-<p style="font-size:28px;line-height:1.5;color:#4A5568">阶段、检查清单、收尾检查都写在流水线文件里；通过的安全门按 HEAD 记住，重跑不会重复评审。</p>
+<p style="font-size:28px;line-height:1.5;color:#4A5568">阶段安全评审固定使用 Claude Code，与兜底设置无关。流水线文件指定检查清单，脚本按 HEAD 记录通过结果。</p>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 11</p>
 <aside>每个阶段就是一次 run-milestones-auto --only 范围。最多 --gate-rounds 轮（默认 3），超过就失败，最后一个会话可以用 claude --resume 接手。阶段还可以配收尾检查：启动开发服务器，跑一个脚本，再停掉服务器。</aside>
 </section>
@@ -374,32 +377,32 @@
 </div>
 <div style="flex:1;display:flex;flex-direction:column;gap:12px;border-top:2px solid #3A4A63;padding:28px 0 0 0">
 <h3 style="font-size:32px;font-weight:700;color:#F2A65A">提交由脚本做</h3>
-<p style="font-size:26px;line-height:1.5;color:#BFC8D6">agent 和兜底会话都不提交、不推送；自动修复和安全评审不能改受保护文档</p>
+<p style="font-size:26px;line-height:1.5;color:#BFC8D6">脚本检查兜底会话改过的文件和 HEAD。发现越界改动或擅自提交时就停止。</p>
 </div>
 </div>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 12</p>
-<aside>这是整套工具的核心思想。还有：邮件授权码只交给发信模块，不进环境变量，opencode、兜底会话和 Claude 都读不到；自动修复和安全评审总是保护 specs/**/plan.md 和 00-conventions.md；refine-plan 按显式允许的范围修改文档。</aside>
+<aside>OpenCode 服务在会话运行时限制写入和 Git 操作。Claude 和 Kimi 的兜底会话遵循提示词约束，脚本在每轮后检查结果。实现失败后的自动修复和阶段安全评审都要保护 plan 与仓库指定的文档。refine-plan 则只允许修改本次评审范围内的文档。</aside>
 </section>
 <section class="slide" id="onboard" data-transition="fade" style="background:#F6F5F0;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:48px">
 <div style="display:flex;flex-direction:column;gap:16px">
 <p style="font-size:28px;font-weight:700;color:#B5541A;letter-spacing:2px">接入一个仓库</p>
-<h2 style="font-size:72px;font-weight:700;line-height:1.15">装一次，处处可用</h2>
+<h2 style="font-size:72px;font-weight:700;line-height:1.15">从 master 安装，在目标仓库接入</h2>
 </div>
 <div style="display:flex;flex-direction:column;gap:0">
 <div style="display:flex;flex-direction:row;align-items:center;gap:40px;padding:22px 0;border-top:1px solid #D6D1C4">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:36px;font-weight:600;color:#B5541A;width:72px">1</p>
 <p style="font-size:30px;width:420px;font-weight:700">安装全局命令</p>
-<p style="flex:1;font-size:28px;color:#4A5568">npm link；Node 24+、opencode ≥ 2.0.18<br>自动修复用已配对的 OpenCode 服务（≥ 2.1.4），安全门还需已登录的 Claude Code ≥ 2.1.259</p>
+<p style="flex:1;font-size:28px;color:#4A5568">准备 Node.js 24+、Git 和 opencode ≥ 2.0.18。克隆工具仓库后，在仓库根目录运行 npm link。</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:40px;padding:22px 0;border-top:1px solid #D6D1C4">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:36px;font-weight:600;color:#B5541A;width:72px">2</p>
-<p style="font-size:30px;width:420px;font-weight:700">复制 .opencode/</p>
-<p style="flex:1;font-size:28px;color:#4A5568">把 examples/.opencode 复制到仓库根，改权限、必读文档、model</p>
+<p style="font-size:30px;width:420px;font-weight:700">初始化目标仓库</p>
+<p style="flex:1;font-size:28px;color:#4A5568">在目标仓库运行 opencode-workflows-init 预览，确认后运行 opencode-workflows-init --apply。</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:40px;padding:22px 0;border-top:1px solid #D6D1C4">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:36px;font-weight:600;color:#B5541A;width:72px">3</p>
-<p style="font-size:30px;width:420px;font-weight:700">写 workflows.json</p>
-<p style="flex:1;font-size:28px;color:#4A5568">可选：name、requiredEnv、protectedDocs、machineNotes</p>
+<p style="font-size:30px;width:420px;font-weight:700">设置评审模型与仓库规则</p>
+<p style="flex:1;font-size:28px;color:#4A5568">在 ~/.config/opencode/review-model 写一行模型名。仓库的环境变量要求、受保护文档等写在 .opencode/workflows.json。</p>
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:40px;padding:22px 0;border-top:1px solid #D6D1C4">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:36px;font-weight:600;color:#B5541A;width:72px">4</p>
@@ -408,12 +411,12 @@
 </div>
 <div style="display:flex;flex-direction:row;align-items:center;gap:40px;padding:22px 0;border-top:1px solid #D6D1C4;border-bottom:1px solid #D6D1C4">
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:36px;font-weight:600;color:#B5541A;width:72px">5</p>
-<p style="font-size:30px;width:420px;font-weight:700">配邮件（可选）</p>
-<p style="flex:1;font-size:28px;color:#4A5568">~/.opencode-workflows/notify.env，放在所有仓库之外</p>
+<p style="font-size:30px;width:420px;font-weight:700">选择兜底、配置邮件</p>
+<p style="flex:1;font-size:28px;color:#4A5568">个人设置共用 ~/.opencode-workflows/config.env。<br>例如写入 FALLBACK_PROVIDER=kimi，邮件设置也放在此文件。</p>
 </div>
 </div>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 13</p>
-<aside>自动修复用 OpenCode 桌面端的后台服务（≥ 2.1.4）上的兜底会话；安全门需要已登录的 Claude Code ≥ 2.1.259；配置了安全门时，缺少 Claude Code 会拒绝运行，可用 --skip-gate 跳过。.gitignore 里加上 .milestone-logs/ 和 .plan-refine-logs/。每对 *-fallback.md 要和主 agent 保持一致，只有 description 和 model 不同。需求文档可以放在 docs/requirements/，plan 引用后评审会按覆盖的条目查漏。更新只需在工具目录 git pull。</aside>
+<aside>旧版升级时，把 ~/.opencode-workflows/notify.env 改名为 config.env。原 master 用户要沿用 Claude 兜底，写 FALLBACK_PROVIDER=claude；原 kimi 用户写 FALLBACK_PROVIDER=kimi；原 opencode 用户可用默认值。若 .opencode/workflows.json 里有旧 fallback 块，把 model 和 agent 分别迁到个人文件的 FALLBACK_MODEL 和 FALLBACK_AGENT 后删除旧块，这两项仅供 OpenCode 使用。OpenCode 兜底需要 2.1.4+ 的后台服务，Claude Code 需要 2.1.259+ 并登录，Kimi Code CLI 需要 2.6.0+ 并登录。旧安装更新后再运行一次 npm link，即可使用新增命令。</aside>
 </section>
 <section class="slide" id="usage" data-transition="fade" style="background:#F6F5F0;color:#14213D;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px 128px 160px;display:flex;flex-direction:column;gap:48px">
 <div style="display:flex;flex-direction:column;gap:16px">
@@ -424,16 +427,18 @@
 <p style="font-size:28px;color:#A9B4C6"># 在目标仓库的功能分支运行，先预览再执行</p>
 <p style="font-size:30px;color:#F4F2EC">refine-and-run --from 35 --to 37 --dry-run</p>
 <p style="font-size:30px;color:#F2A65A">refine-and-run --from 35 --to 37</p>
-<p style="font-size:28px;color:#A9B4C6;padding:20px 0 0 0"># 已有就绪的 plan：直接执行</p>
-<p style="font-size:30px;color:#F4F2EC">run-milestones-auto --from 35 --to 37</p>
+<p style="font-size:28px;color:#A9B4C6;padding:20px 0 0 0"># 已有就绪的 plan，这一次用 Claude Code 兜底</p>
+<p style="font-size:30px;color:#F4F2EC">run-milestones-auto --only 35 --fallback-provider claude</p>
+<p style="font-size:28px;color:#A9B4C6;padding:20px 0 0 0"># 连续推进，最多做两个里程碑，缺 plan 时自动起草</p>
+<p style="font-size:30px;color:#F4F2EC">auto-milestones --max 2</p>
 <p style="font-size:28px;color:#A9B4C6;padding:20px 0 0 0"># 分阶段、带安全门</p>
 <p style="font-size:30px;color:#F4F2EC">run-gated-stages --pipeline oauth</p>
 </div>
 <p style="position:absolute;left:128px;bottom:64px;width:1664px;font-size:24px;color:#7A8291">opencode-workflows · 14</p>
-<aside>先看要做什么可以加 --dry-run。在 opencode 交互界面里，同样的流程是 /refine-plan 和 /implement-plan。命令在仓库的任意子目录都能用。每个命令都有 --help。测试不访问网络、不发邮件、不需要 opencode：用一个假的 opencode 跑，npm test 即可。</aside>
+<aside>选择兜底时，优先使用 --fallback-provider，其次是环境变量 OPENCODE_WORKFLOWS_FALLBACK_PROVIDER，再看个人 config.env 的 FALLBACK_PROVIDER，均未设置就用 opencode。auto-milestones 默认为每个里程碑运行 refine-and-run --autopilot，评审阶段的取舍记入 refine-report.md，实现阶段的取舍记入 NOTES.md。遇到外部依赖或需要你决定的事会停下。</aside>
 </section>
 <section class="slide" id="closing" data-transition="fade" style="background:#0F1B2D;color:#F4F2EC;font-family:'Noto Sans SC', Arial, sans-serif;padding:128px;display:flex;flex-direction:column;justify-content:center;gap:40px">
-<h1 style="font-size:112px;font-weight:900;line-height:1.15">你写 plan，<br>它交付提交。</h1>
+<h1 style="font-size:112px;font-weight:900;line-height:1.15">从设计文档或 plan，<br>到通过验收的提交</h1>
 <p style="font-size:36px;line-height:1.5;color:#BFC8D6;width:1300px">独立审查，脚本验收，超时中止。失败尝试修复，配置邮件后发送结果。</p>
 <p style="font-family:'JetBrains Mono', 'Courier New', monospace;font-size:30px;color:#F2A65A"><a href="https://github.com/Thyiad/opencode-workflows" target="_blank" rel="noopener noreferrer">github.com/Thyiad/opencode-workflows</a></p>
 <aside>结束。欢迎提问。</aside>
