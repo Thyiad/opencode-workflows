@@ -8,6 +8,7 @@
 | `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：opencode 实现 → 独立审查 → 统一执行完整验收 → 提交 |
 | `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让 Claude Code 无人值守地分析修复 |
 | `refine-and-run` | 从初版 plan 到提交的代码：先用 `refine-plan` 评审选中的全部 plan 并提交，全部通过后再 `run-milestones-auto`；有 plan 需要你就不写代码 |
+| `auto-milestones` | 一个接一个推进里程碑：没有现成 plan 时让 AI 会话读设计文档起草下一个，检查、提交后跑 `refine-and-run --autopilot`，再做下一个；碰到要等别人或要你决定的就停下发邮件 |
 | `run-gated-stages` | 按流水线文件分阶段跑 `run-milestones-auto`，阶段之间做安全评审和收尾检查 |
 | `opencode-workflows-mail` | 发一封测试邮件，确认邮件通知配好了 |
 | `opencode-workflows-init` | 让一个仓库接入这套流程：复制 `examples/.opencode`、补 `.gitignore`、在 `AGENTS.md` 里写「里程碑自动推进」区块；默认只预览，加 `--apply` 才写文件，不提交 |
@@ -24,13 +25,13 @@ cd opencode-workflows
 npm link
 ```
 
-`npm link` 把上面六个命令链接到 npm 的全局 bin 目录（就是 `npm prefix -g` 下的 `bin`），指向这个目录里的文件。确认装好了：
+`npm link` 把上面这些命令链接到 npm 的全局 bin 目录（就是 `npm prefix -g` 下的 `bin`），指向这个目录里的文件。确认装好了：
 
 ```bash
 refine-plan --help
 ```
 
-- **更新**：在这个目录里 `git pull` 即可，全局命令是指向这里的链接，不用重新安装。
+- **更新**：在这个目录里 `git pull` 即可，全局命令是指向这里的链接，不用重新安装；新版本**新增了命令**时（比如 `auto-milestones`）要再执行一次 `npm link`，新命令才会出现。
 - **用 nvm 的话**：全局 bin 目录跟着 Node 版本走，切换到另一个 Node 版本后要在这个目录里再执行一次 `npm link`。
 - **卸载**：`npm rm -g opencode-workflows`。
 - **Windows**：同样执行 `npm link`，npm 会生成 `.cmd` 包装，命令名一样。
