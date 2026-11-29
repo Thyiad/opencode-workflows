@@ -54,7 +54,8 @@ test('--autopilot is off by default and given to refine-plan and refine-and-run 
   const auto = parseRun(['--only', '35', '--autopilot'])
   assert.equal(auto.autopilot, true)
   assert.ok(auto.refineArgs.includes('--autopilot'))
-  assert.ok(!auto.autoArgs.includes('--autopilot'), 'run-milestones-auto does not know it')
+  assert.ok(auto.autoArgs.includes('--autopilot'), 'run-milestones-auto settles trade-offs of the implementation too')
+  assert.ok(!plain.autoArgs.includes('--autopilot'))
   assert.match(continueCommand(auto), /--autopilot/u)
 })
 

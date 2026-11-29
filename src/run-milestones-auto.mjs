@@ -60,6 +60,7 @@ import {
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { continueSelection, formatDuration, killTree, listMilestones, milestoneTitle, protectedBranch, selectMilestones, statusOf, stopTrees, summarizeTimings, targetOf } from './run-milestones.mjs'
+import { tradeoffLines, tradeoffsOf } from './tradeoffs.mjs'
 
 // The repository this run works on (the current directory's), and the runner
 // next to this file in the package.
@@ -92,6 +93,9 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   --claude-timeout-minutes <n>  一轮 Claude 的时间上限（默认 60）
   --notify-config <文件>        邮件配置（默认 ~/.opencode-workflows/notify.env）
   --no-handover                 放弃后不在终端里打开 Claude 会话
+  --autopilot                   默认关闭。失败时让 Claude 把实现和审查里的取舍点自己定下：写进里程碑目录的 NOTES.md，
+                                并记入邮件的「自动定的取舍」；改服务器、碰密钥和线上数据、需求相悖、安全拿不准、
+                                命中 autopilot.stopFor 的主题仍然交给你
   -h, --help                    显示本说明
 
 例子：
@@ -113,7 +117,7 @@ Claude：需要 Claude Code 2.1.259 或更高并已登录；手机接管（Remot
 `
 
 export function parseArgs(argv) {
-  const options = { fixRounds: 2, claudeTimeoutMinutes: 60, notifyConfig: DEFAULT_CONFIG_FILE, handover: true, help: false, runnerArgs: [] }
+  const options = { fixRounds: 2, claudeTimeoutMinutes: 60, notifyConfig: DEFAULT_CONFIG_FILE, handover: true, autopilot: false, help: false, runnerArgs: [] }
   const value = index => {
     if (argv[index] === undefined) throw new Error(`${argv[index - 1]} 需要一个值`)
     return argv[index]
@@ -124,6 +128,7 @@ export function parseArgs(argv) {
     else if (arg === '--claude-timeout-minutes') options.claudeTimeoutMinutes = Number(value(++index))
     else if (arg === '--notify-config') options.notifyConfig = resolve(value(++index))
     else if (arg === '--no-handover') options.handover = false
+    else if (arg === '--autopilot') options.autopilot = true
     else if (arg === '-h' || arg === '--help') options.help = true
     else options.runnerArgs.push(arg)
   }
@@ -255,8 +260,28 @@ export function fixPrompt(context) {
     '- Read big logs with grep/tail, not whole.',
     '- Never copy secrets (keys, tokens, passwords, connection strings with passwords) into files or into your answer.',
     '',
+    ...(context.autopilot ? autopilotFixSection(context) : []),
     ...(machineNotes.length > 0 ? ['## Known facts about this machine', '', ...machineNotes.map(note => `- ${note}`), ''] : []),
   ].join('\n')
+}
+
+// Added to the prompt with --autopilot: the session may settle trade-offs
+// itself, but every one goes into the milestone's NOTES.md and back in `tradeoffs`.
+export function autopilotFixSection(context) {
+  const { target, stopFor = [] } = context
+  const notes = `${target.spec}/NOTES.md`
+  return [
+    '## Autopilot is on',
+    '',
+    'The user started this run with `--autopilot` and is not available. For this run the rules about decisions change: when the failure comes down to a choice between acceptable technical options (the review keeps bouncing the milestone at the same place, two ways to satisfy the plan, a rare failure window that would need new machinery), you settle it yourself instead of choosing `give-up`.',
+    '',
+    `- Pick the simplest option that keeps the plan's stated goals and its acceptance commands. Record it in \`${notes}\` (create the file if it is missing, append and never rewrite what is there) under the heading \`## 自动定的取舍\`: the stuck point, what was chosen, why. The runner commits that file with the milestone.`,
+    '- Every trade-off also goes into `tradeoffs` of your answer as { point, choice, reason }, the same content as in the file: the wrapper copies them into the email. A round that edits the notes file without `tradeoffs`, or returns `tradeoffs` without editing the file, is not accepted and the run stops.',
+    '- Still `give-up`, never settle yourself: anything that needs a change to a server, its configuration, a deployment or online data; credentials, secrets or money; anything about security you are not sure of; a conflict between plan.md and the requirement or design documents it relies on (what to build is the user\'s decision); a decision that plan.md, `specs/00-conventions.md` or a design document already records; a desktop application to close or a system or security setting.',
+    '- Never settle a trade-off by weakening the plan: no dropped or loosened acceptance commands, tests or scope. Cutting scope is the user\'s decision.',
+    ...(stopFor.length > 0 ? [`- Topics the user always keeps for themselves (\`autopilot.stopFor\`): ${stopFor.map(topic => `\`${topic}\``).join(', ')}. If the failure touches one of them, choose \`give-up\`.`] : []),
+    '',
+  ]
 }
 
 export function followUpPrompt(context) {
@@ -341,7 +366,7 @@ export function successReport(report) {
     lines.push('')
   }
   if (report.commits.length) lines.push(...commitLines(report), '')
-  if (report.rounds.length) lines.push('Claude 修复了什么：', ...roundLines(report.rounds), '')
+  if (report.rounds.length) lines.push('Claude 修复了什么：', ...roundLines(report.rounds), '', ...tradeoffLines(tradeoffsOf(report.rounds)))
   lines.push('耗时（本次运行的全部尝试）：', ...timingLines(report), '', `命令：${report.command}`)
   return { subject, text: `${lines.join('\n')}\n` }
 }
@@ -371,7 +396,7 @@ export function failureReport(report) {
   else lines.push('  按上面的原因和下面的日志修好，再按「修好后继续」的命令接着跑。')
   lines.push('')
   if (report.details) lines.push('详情：', ...report.details.split('\n').map(line => `  ${line}`), '')
-  if (rounds.length) lines.push('Claude 已经做了：', ...roundLines(rounds), '')
+  if (rounds.length) lines.push('Claude 已经做了：', ...roundLines(rounds), '', ...tradeoffLines(tradeoffsOf(rounds)))
   lines.push('日志：')
   if (failed.runnerLog) lines.push(`  驱动脚本：${failed.runnerLog}`)
   lines.push(`  耗时记录：${join(report.repoRoot, '.milestone-logs', 'timings.jsonl')}`, '')
@@ -508,8 +533,10 @@ export async function autoRun(options, deps) {
       statusPath: `${target.spec}/STATUS`, workingStatus: deps.workingStatus(milestone),
       attempts: deps.attemptsOf(milestone.name), tail: lastRun.tail.split(/\r?\n/u).slice(-60).join('\n'),
       gitStatus: deps.gitStatus(target.cwd),
+      autopilot: options.autopilot, stopFor: deps.stopFor?.() ?? [],
     }
     const before = deps.fingerprint(milestone)
+    const notesBefore = options.autopilot && deps.notesHash ? deps.notesHash(milestone) : null
     const claudeStarted = deps.now()
     deps.log(`\n→ ${milestone.name} 失败，交给 Claude 分析修复（第 ${context.round}/${options.fixRounds} 轮，会话 ${session.id}）……\n`)
     const answer = await deps.runClaude({
@@ -529,6 +556,18 @@ export async function autoRun(options, deps) {
 
     let next = answer.decision.next
     if (next === 'give-up') return deliver('failure', { failed })
+    // --autopilot: a trade-off is written to the milestone's notes and sent back, or it is not settled.
+    if (options.autopilot && deps.notesHash) {
+      const notesPath = `${target.spec}/NOTES.md`
+      const changed = deps.notesHash(milestone) !== notesBefore
+      const reported = (answer.decision.tradeoffs ?? []).length > 0
+      if (changed && !reported) {
+        return deliver('failure', { failed, reason: `自动模式下 Claude 改了 ${notesPath} 却没有回传取舍（tradeoffs），没有记录的取舍不算数，没有重跑驱动脚本；请看这个文件，不同意就改回去。` })
+      }
+      if (!changed && reported) {
+        return deliver('failure', { failed, reason: `自动模式下 Claude 回传了取舍，但 ${notesPath} 没有改动，取舍没有写进里程碑目录，没有重跑驱动脚本。` })
+      }
+    }
     if (next === 'accept') {
       if (deps.fingerprint(milestone) !== before) {
         next = 'review'
@@ -633,6 +672,13 @@ function createDeps(mailConfig, command, config) {
       if (committed === null) unlinkSync(file)
       else writeFileSync(file, committed)
       process.stdout.write(`已清除 ${relative(root, file) || file} 里的 APPROVED，让 agent 重新接手。\n`)
+    },
+    stopFor: () => config.autopilot?.stopFor ?? [],
+    // The milestone's notes file, where --autopilot records what it settled: null when there is none.
+    notesHash: milestone => {
+      const target = targetOf(milestone)
+      const file = join(target.cwd, target.spec, 'NOTES.md')
+      return existsSync(file) ? createHash('sha256').update(readFileSync(file)).digest('hex') : null
     },
     fingerprint: milestone => fingerprint(repoOf(milestone)),
     head: cwd => gitOut(['rev-parse', 'HEAD'], cwd)?.trim() ?? null,
