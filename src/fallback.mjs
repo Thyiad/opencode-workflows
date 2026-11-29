@@ -24,8 +24,10 @@
 // is skipped and the run reports it.
 //
 // Which model: --fallback-model, then OPENCODE_WORKFLOWS_FALLBACK_MODEL, then
-// .opencode/workflows.json `fallback.model`, then DEFAULT_FALLBACK_MODEL. The
-// roles of the main flow keep the models of their agent files.
+// FALLBACK_MODEL in the user configuration ~/.opencode-workflows/config.env,
+// then DEFAULT_FALLBACK_MODEL; never the repository's settings. The roles of
+// the main flow keep the models of their agent files. Whether this session or
+// a headless Claude Code or Kimi Code round takes over is fallback-provider.mjs's.
 //
 // The answer: OpenCode has no JSON-schema output for a session turn (`opencode
 // run --format json` prints events), so the session writes its decision as one

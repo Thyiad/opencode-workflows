@@ -115,20 +115,23 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   run-milestones-auto --only 23 --fallback-model gogogo/claude-opus-5-5
 
 兜底会话：
-  服务    --opencode-server（密码用 OPENCODE_PASSWORD）> 环境变量 OPENCODE_WORKFLOWS_SERVER >
+  用谁    --fallback-provider > 环境变量 OPENCODE_WORKFLOWS_FALLBACK_PROVIDER > config.env 的 FALLBACK_PROVIDER >
+          默认 opencode；也可以是 claude（claude -p）或 kimi（kimi -p）。以下两项只对 opencode 生效。
+  服务    --opencode-server（密码用 OPENCODE_PASSWORD）> 环境变量 OPENCODE_WORKFLOWS_SERVER > config.env 的 OPENCODE_SERVER >
           OpenCode 桌面端登记的后台服务（~/.local/state/opencode/service.json）。不会自己启动服务。
-  模型    --fallback-model > 环境变量 OPENCODE_WORKFLOWS_FALLBACK_MODEL > .opencode/workflows.json 的
-          fallback.model > 默认 gogogo/claude-opus-5-5。主流程各角色的模型不受影响。
+  模型    --fallback-model > 环境变量 OPENCODE_WORKFLOWS_FALLBACK_MODEL > config.env 的 FALLBACK_MODEL >
+          默认 gogogo/claude-opus-5-5。主流程各角色的模型不受影响。
   每一轮的提示词和过程在 .milestone-logs/fallback-*.log，创建过的会话记在 .milestone-logs/fallback-sessions.jsonl。
 
-邮件配置放在所有仓库之外（Windows：%USERPROFILE%\\.opencode-workflows\\notify.env），一行一个 KEY=VALUE：
+用户配置放在所有仓库之外（Windows：%USERPROFILE%\\.opencode-workflows\\config.env），邮件和兜底共用，一行一个 KEY=VALUE：
   SMTP_USER=<QQ 号>@qq.com
   SMTP_PASS=<QQ 邮箱的授权码，不是 QQ 密码>
   MAIL_TO=<收件地址>             可选，默认同 SMTP_USER；多个用逗号分隔
+  FALLBACK_PROVIDER=opencode     可选：opencode、claude 或 kimi
   授权码：QQ 邮箱网页版 → 设置 → 账户 → POP3/IMAP/SMTP 服务 → 开启 → 生成授权码
   试发一封：opencode-workflows-mail --test
-没有这个文件时照常运行，只是不发邮件。
-详见根 README「OpenCode 兜底会话」。
+没有这个文件或没写 SMTP_USER、SMTP_PASS 时照常运行，只是不发邮件。
+详见根 README「兜底会话」。
 `
 
 export function parseArgs(argv) {

@@ -181,8 +181,9 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
 plan.md 的大小（字节，同 wc -c）：超过提醒线（默认 ${DEFAULT_PLAN_SIZE.warnBytes}）时 --check 提示评审员点名最值得拆出或
 删掉的部分，不阻塞；超过上限（默认 ${DEFAULT_PLAN_SIZE.maxBytes}）时，--dry-run 和 --start 报错，每轮 --check 都会停止评审，
 先拆分或删减。两条线在 .opencode/workflows.json 的 planSize.warnBytes、planSize.maxBytes 里改，0 = 不限。
-兜底会话：服务 --opencode-server（密码用 OPENCODE_PASSWORD）> OPENCODE_WORKFLOWS_SERVER > 桌面端登记的后台服务；
-模型 --fallback-model > OPENCODE_WORKFLOWS_FALLBACK_MODEL > .opencode/workflows.json 的 fallback.model >
+兜底：用谁 --fallback-provider > OPENCODE_WORKFLOWS_FALLBACK_PROVIDER > ~/.opencode-workflows/config.env 的 FALLBACK_PROVIDER >
+默认 opencode（也可以是 claude、kimi）。opencode 的服务 --opencode-server（密码用 OPENCODE_PASSWORD）> OPENCODE_WORKFLOWS_SERVER >
+config.env 的 OPENCODE_SERVER > 桌面端登记的后台服务；模型 --fallback-model > OPENCODE_WORKFLOWS_FALLBACK_MODEL > config.env 的 FALLBACK_MODEL >
 默认 gogogo/claude-opus-5-5。plan-editor、plan-reviewer 的模型不受影响。
 --autopilot：会话自己定的每一条取舍（卡住的点、定下的选择、理由）都必须以 tradeoffs 回传，并写进 refine-report.md 和邮件的「自动定的取舍」一节；
 没有回传取舍就不算解决。.opencode/workflows.json 的 autopilot.stopFor 里的主题永远交给你。

@@ -6,7 +6,7 @@
 // batch of milestones.
 //
 // Each stage is one `run-milestones-auto --only <range>` run (its failures go
-// to run-milestones-auto's OpenCode fallback session and are mailed as there).
+// to run-milestones-auto's fallback session and are mailed as there).
 // The security gate below still runs on Claude Code. The gate follows when the
 // stage succeeded:
 //   1. `claude -p` reviews the stage's diff (base..HEAD in the stage's
@@ -66,11 +66,11 @@ export const USAGE = `用法：run-gated-stages --pipeline <名称> [--stages a,
   --gate-rounds <n>       安全评审最多几轮（默认 3；每轮都是新的 Claude Code 会话：安全评审仍用 Claude Code）
   --skip-gate             不做安全评审
   --skip-check            不做收尾检查
-  --notify-config <文件>  邮件配置（默认 ~/.opencode-workflows/notify.env）
+  --config <文件>         用户配置（邮件和兜底，默认 ~/.opencode-workflows/config.env），也传给 run-milestones-auto；旧名 --notify-config 仍可用
   --dry-run               只打印计划
   -h, --help              显示本说明
-其余参数（--fix-rounds、--fallback-model、--fallback-timeout-minutes、--opencode-server、--allow-dirty、
---agent-timeout-hours……）原样传给 run-milestones-auto，阶段失败时由它交给 OpenCode 兜底会话；
+其余参数（--fix-rounds、--fallback-provider、--fallback-model、--fallback-timeout-minutes、--opencode-server、--allow-dirty、
+--agent-timeout-hours……）原样传给 run-milestones-auto，阶段失败时由它交给兜底会话（默认 OpenCode）；
 --only/--from/--to/--resume/--review 由阶段决定，不能传。
 `
 
@@ -326,7 +326,11 @@ export function parseArgs(argv) {
     else if (arg === '--gate-rounds') options.gateRounds = Number(value())
     else if (arg === '--skip-gate') options.skipGate = true
     else if (arg === '--skip-check') options.skipCheck = true
-    else if (arg === '--notify-config') options.notifyConfig = resolve(value())
+    else if (arg === '--config' || arg === '--notify-config') {
+      options.notifyConfig = resolve(value())
+      // The stages read the same settings, the fallback's included.
+      options.passthrough.push('--config', options.notifyConfig)
+    }
     else if (arg === '--dry-run') options.dryRun = true
     else if (arg === '-h' || arg === '--help') options.help = true
     else if (['--only', '--from', '--to', '--resume', '--review'].includes(arg)) throw new Error(`${arg} 由阶段决定，不能传给流水线；要精确控制请直接用 run-milestones-auto.mjs`)
