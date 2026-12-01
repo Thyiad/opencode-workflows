@@ -67,7 +67,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 --autopilot（默认关闭）：评审不收敛或有「需人工决定」的问题时，让兜底会话把卡住的点定成取舍，写进 plan，并记入 refine-report.md 和邮件的「自动定的取舍」；
   .opencode/workflows.json 的 autopilot.stopFor 里的主题、autopilot.externalMilestones 里的里程碑仍然交给你。继续命令里会带着它。
   写代码阶段同样生效（也传给 run-milestones-auto）：实现失败时兜底会话把取舍写进里程碑目录的 NOTES.md 并记入邮件；
-  改服务器、碰密钥和线上数据、需求相悖、安全拿不准的仍然交给你。
+  改服务器、碰密钥和线上数据、需求相悖、改或推翻已定的决定、真正的安全风险仍然交给你；沿用已定决定、维持现有行为由会话自己定。
 两边都给：--fix-rounds、--fallback-timeout-minutes（旧名 --claude-timeout-minutes）、--fallback-provider（旧名 --fixer）、
           --fallback-model、--opencode-server、--config（旧名 --notify-config）、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
 其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。

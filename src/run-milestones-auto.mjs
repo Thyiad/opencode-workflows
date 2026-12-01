@@ -104,8 +104,8 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   --fallback-provider <名字>          这次用谁兜底：opencode（默认）、claude 或 kimi；平时写在 config.env 的 FALLBACK_PROVIDER；旧名 --fixer 仍可用
   --no-handover                       放弃后不让会话整理交接摘要，会话保持无人值守时的权限
   --autopilot                         默认关闭。失败时让兜底会话把实现和审查里的取舍点自己定下：写进里程碑目录的 NOTES.md，
-                                      并记入邮件的「自动定的取舍」；改服务器、碰密钥和线上数据、需求相悖、安全拿不准、
-                                      命中 autopilot.stopFor 的主题仍然交给你
+                                      并记入邮件的「自动定的取舍」；改服务器、碰密钥和线上数据、需求相悖、改或推翻已定的决定、
+                                      真正的安全风险、命中 autopilot.stopFor 的主题仍然交给你
   -h, --help                          显示本说明
 
 例子：
@@ -306,7 +306,9 @@ export function autopilotFixSection(context) {
     '',
     `- Pick the simplest option that keeps the plan's stated goals and its acceptance commands. Record it in \`${notes}\` (create the file if it is missing, append and never rewrite what is there) under the heading \`## 自动定的取舍\`: the stuck point, what was chosen, why. The runner commits that file with the milestone.`,
     '- Every trade-off also goes into `tradeoffs` of your answer as { point, choice, reason }, the same content as in the file: the wrapper copies them into the email. A round that edits the notes file without `tradeoffs`, or returns `tradeoffs` without editing the file, is not accepted and the run stops.',
-    '- Still `give-up`, never settle yourself: anything that needs a change to a server, its configuration, a deployment or online data; credentials, secrets or money; anything about security you are not sure of; a conflict between plan.md and the requirement or design documents it relies on (what to build is the user\'s decision); a decision that plan.md, `specs/00-conventions.md` or a design document already records; a desktop application to close or a system or security setting.',
+    '- Keeping a recorded decision is a trade-off you settle yourself: when plan.md, `specs/00-conventions.md` or a design document already records a decision, keep it unchanged and record that like any other trade-off. Only changing or reversing such a decision is `give-up`.',
+    '- "Security" here means a real risk: users could see data outside their scope, permissions get wider, credentials or secrets leak, data is lost, or money is involved. Keeping existing behaviour unchanged, or narrowing it, is not a security question: settle it. So is a review that keeps bouncing on a race window between two reads whose worst outcome is a smaller result or an over-cautious error, never data outside the scope: accept that window and record it.',
+    '- Still `give-up`, never settle yourself: anything that needs a change to a server, its configuration, a deployment or online data; credentials, secrets or money; a real security risk as defined above that you are not sure how to avoid; a conflict between plan.md and the requirement or design documents it relies on (what to build is the user\'s decision); changing or reversing a recorded decision; a desktop application to close or a system or security setting.',
     '- Never settle a trade-off by weakening the plan: no dropped or loosened acceptance commands, tests or scope. Cutting scope is the user\'s decision.',
     ...(stopFor.length > 0 ? [`- Topics the user always keeps for themselves (\`autopilot.stopFor\`): ${stopFor.map(topic => `\`${topic}\``).join(', ')}. If the failure touches one of them, choose \`give-up\`.`] : []),
     '',

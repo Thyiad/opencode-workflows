@@ -54,6 +54,10 @@ test('the autopilot template: the command points at the AGENTS.md block, which k
   assert.match(block, /--skip-refine/u)
   assert.match(block, /必须停下来问用户/u)
   for (const stop of ['仓库外的团队', '设计文档里已经写明的决定', '线上服务器配置', '安全方面拿不准']) assert.ok(block.includes(stop), stop)
+  // The stop list is narrow: keeping a decision or existing behaviour is settled by the session.
+  assert.ok(block.includes('沿用它、保持不变不算'), 'keeping a recorded decision is not a reason to stop')
+  assert.ok(block.includes('维持现有行为或收窄的不算'), 'keeping existing behaviour is not a security stop')
+  assert.ok(block.includes('不停下来问用户'), 'ordinary trade-offs are settled without asking')
   assert.match(block, /单独列出/u, 'every trade-off decided for the user is reported')
 })
 

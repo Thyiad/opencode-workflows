@@ -161,7 +161,8 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --no-handover                 需要你处理时，不让会话整理交接摘要，会话保持无人值守时的权限
   --accept-decisions            评审通过但有「需人工决定」的问题时也算通过，不停下来
   --autopilot                   默认关闭。评审不收敛或有「需人工决定」的问题时，让兜底会话把卡住的点定成取舍（写进 plan，并记入报告和邮件）；
-                                命中 workflows.json 的 autopilot.stopFor、涉及已定设计决定或安全拿不准时仍然交给你
+                                命中 workflows.json 的 autopilot.stopFor、要改或推翻已定的决定、真正的安全风险时仍然交给你
+                                （沿用已定决定、维持现有行为不算，会话自己定）
   --no-success-mail             全部通过时不发邮件（refine-and-run 用）
   --continue-command <命令>     邮件和兜底会话告诉你处理好后运行的命令（默认重跑本命令）
   --results-file <文件>         把每个规格的结果写成 JSON（refine-and-run 用）
@@ -1078,7 +1079,9 @@ export function autopilotSection(context) {
     '',
     '- Settle it by choosing the simplest option that keeps the plan\'s stated goals and its acceptance commands, and write the choice into the documents in scope (plan.md, and the milestone\'s NOTES.md when it is in scope) as an explicit trade-off: what is accepted, what is left out, why. Do not add machinery for a rare failure window: accept the risk or cut the scope, and say so.',
     '- Every trade-off you settle goes into `tradeoffs` of your answer as { point, choice, reason }. The wrapper copies them into refine-report.md and the mail under "自动定的取舍"; `next: rerun` without `tradeoffs` after a stuck point counts as not settled.',
-    '- Still `give-up`, never settle yourself: a decision that the plan, `specs/00-conventions.md` or a document the plan relies on already records (do not change it); anything about security, credentials, data loss or money that you are not sure of; a milestone that waits for someone else; files outside the documents in scope that were changed.',
+    '- Keeping a recorded decision is a trade-off you settle yourself: when the plan, `specs/00-conventions.md` or a document the plan relies on already records a decision, keep it unchanged and list that in `tradeoffs`. Only changing or reversing such a decision is `give-up`.',
+    '- "Security" here means a real risk: users could see data outside their scope, permissions get wider, credentials or secrets leak, data is lost, or money is involved. Keeping existing behaviour unchanged, or narrowing it, is not a security question: settle it.',
+    '- Still `give-up`, never settle yourself: changing or reversing a recorded decision; a real security risk as defined above that you are not sure how to avoid; a milestone that waits for someone else; files outside the documents in scope that were changed.',
     ...(stopFor.length > 0 ? [`- Topics the user always keeps for themselves (\`autopilot.stopFor\`): ${stopFor.map(topic => `\`${topic}\``).join(', ')}. If a stuck point touches one of them, choose \`give-up\`.`] : []),
     '',
   ]

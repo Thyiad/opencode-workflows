@@ -13,7 +13,7 @@ import {
   fallbackReportSection, refineEntries, reviewedRecord, section, startRun, worstResult, worktreeSnapshot,
   DEFAULT_MAX_TOTAL_ROUNDS, convergenceProblem, convergenceStop, historyLines, markFresh, reviewHistory,
   DEFAULT_MAX_GROWTH, MIN_GROWTH_BYTES, continuedIssues, growthProblem, repeatedBlocking, stopReasons, unattendedNote,
-  DEFAULT_MAX_ROUNDS, planSizeProblem, planSizeText,
+  DEFAULT_MAX_ROUNDS, planSizeProblem, planSizeText, autopilotSection,
 } from '../src/refine-plan.mjs'
 import { startFakeOpenCode, writeAnswer } from './fake-opencode-server.mjs'
 import { repoRootOf } from '../src/config.mjs'
@@ -1745,4 +1745,13 @@ test('plan size: preview, start and the first check enforce the same byte limit'
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('autopilot settles keeping a recorded decision and hands over only changing it or a real security risk', () => {
+  const text = autopilotSection({ stopFor: [] }).join('\n')
+  assert.match(text, /Keeping a recorded decision is a trade-off you settle yourself/u)
+  assert.match(text, /Only changing or reversing such a decision is `give-up`/u)
+  assert.match(text, /users could see data outside their scope, permissions get wider/u)
+  assert.match(text, /Keeping existing behaviour unchanged, or narrowing it, is not a security question/u)
+  assert.doesNotMatch(text, /security, credentials, data loss or money that you are not sure of/u)
 })

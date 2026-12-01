@@ -102,6 +102,12 @@ test('the fix prompt asks for NOTES.md and tradeoffs only with --autopilot, and 
   assert.match(prompt, /server, its configuration, a deployment or online data/u)
   assert.match(prompt, /conflict between plan\.md and the requirement or design documents/u)
   assert.match(prompt, /autopilot\.stopFor.*`计费`/u)
+  // Keeping a recorded decision and accepting a harmless race window are settled, not handed over.
+  assert.match(prompt, /Keeping a recorded decision is a trade-off you settle yourself/u)
+  assert.match(prompt, /Only changing or reversing such a decision is `give-up`/u)
+  assert.match(prompt, /Keeping existing behaviour unchanged, or narrowing it, is not a security question/u)
+  assert.match(prompt, /race window between two reads/u)
+  assert.doesNotMatch(prompt, /anything about security you are not sure of/u)
   assert.match(prompt, /`tradeoffs` an array of/u)
   const follow = followUpPrompt({ ...context, round: 2, autopilot: true, previous: { decision: decision('review'), applied: 'review' } })
   assert.match(follow, /"tradeoffs"/u)

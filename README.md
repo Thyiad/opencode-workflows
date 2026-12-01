@@ -58,7 +58,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
 
 之后改了包里的区块正文，在各仓库执行 `opencode-workflows-init --apply --update-agents` 就能同步，只改 `AGENTS.md`，不动别的文件。执行完请检查 `git diff` 后自己提交，再按仓库情况填写 `.opencode/workflows.json` 的 `requiredEnv`、`protectedDocs` 和 `machineNotes`。
 
-接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run --autopilot`、评审不收敛时由兜底会话把卡住的点定成取舍（逐条记入 `refine-report.md`、邮件和最后的汇报）、完成后做下一个；遇到要等仓库外团队、要改已定的产品决定、要动线上服务器或密钥、安全上拿不准的情况会停下来问你。不开 opencode 会话时，在终端里运行 `auto-milestones` 也是同样的流程，见「auto-milestones」。
+接入后，在 opencode 里说「继续后面的里程碑」，或使用 `/auto-milestones [起始编号] [--to 结束编号]`，就会按 `AGENTS.md` 区块里的规则自动推进：起草 plan、跑 `refine-and-run --autopilot`、评审不收敛时由兜底会话把卡住的点定成取舍（逐条记入 `refine-report.md`、邮件和最后的汇报）、完成后做下一个；遇到要等仓库外团队、要改或推翻已定的产品决定、要动线上服务器或密钥、真正的安全风险（会让用户看到范围外的数据、放宽权限、泄露密钥、丢数据）的情况会停下来问你；沿用已定的决定、维持现有行为、评审在同一处反复退回这类普通取舍由会话自己定，记下来在汇报里列出。不开 opencode 会话时，在终端里运行 `auto-milestones` 也是同样的流程，见「auto-milestones」。
 
 **手动步骤**（`init` 做的就是这些，想自己控制每一步时用）：
 
@@ -142,7 +142,7 @@ plan-editor 调用只读的 plan-reviewer 评审 plan，按意见修改，循环
 
 需要你处理时——运行失败、达到轮次上限仍有阻塞问题，或评审通过但有「需人工决定」的问题——先交给兜底会话处理一轮（默认 OpenCode，见「兜底会话」；`--fix-rounds`，默认 1；0 不处理）。它只能改范围内的文档（OpenCode 会话的权限只放行这些文档和它的结论文件，Claude、Kimi 靠事后检查）：能从代码、约定和需求文档里找到答案的阻塞问题它直接改，然后**重新评审一遍**（新的 opencode 会话，从第 1 轮开始，所以评审员也会复核兜底会话的修改）；真正要你决定的事它不替你决定，只把每个问题整理成选项和推荐写进邮件。改了范围以外的文件或提交了就停下，不再评审。还需要你时，会话停止自动修改，整理出要你决定的问题、选项和建议，然后发邮件，写明会话标题、会话 ID、项目目录和打开方式：在已配对的手机或电脑上打开同一个会话继续；处理好后按邮件里「处理好后继续」的命令重跑。批量时每个规格各自处理，汇总邮件里列出每个要接管的会话。`--accept-decisions` 让「需人工决定」的问题不再拦住通过（你做完决定、写进 plan 后重跑时用），`--no-handover` 见「兜底会话」。兜底会话处理过时，`refine-report.md` 末尾多一节「无人值守兜底会话的处理」，并列出会话 ID 和之前各次运行的记录目录。
 
-**`--autopilot`（默认关闭，无人值守地连续推进时用）。** 评审不收敛，或通过但有「需人工决定」的问题时，不再直接交给你，而是让兜底会话把卡住的点定成取舍：选保住 plan 目标和验收命令的最简方案，写进 plan，并且每一条必须以 `tradeoffs`（`point`、`choice`、`reason`）回传。refine-plan 把它们写进 `refine-report.md` 的「自动定的取舍」一节和邮件（批量时每个规格各列一份）；没有回传取舍的 `rerun` 不算解决，不再评审，交给你。取舍定下后、重新评审之前自动重置评审历史（等同 `--fresh`），旧记录不会再把它判成不收敛。仍然交给你的：会话选了 `give-up`、涉及设计文档或 plan 里已定的决定、安全上拿不准、命中 `.opencode/workflows.json` 的 `autopilot.stopFor` 里的主题；`autopilot.externalMilestones` 里的里程碑，`refine-and-run --autopilot` 在评审和写代码之前就停下并发邮件。`refine-and-run` 把 `--autopilot` 同时传给 refine-plan 和 run-milestones-auto，「处理好后继续」的命令里也带着它。`run-milestones-auto --autopilot` 管写代码阶段：实现失败交给兜底会话时，实现和审查里的取舍点（审查在同一处反复退回、要为少见窗口新增机制等）由它自己定下，写进里程碑目录的 `NOTES.md`（随里程碑一起提交），同时以 `tradeoffs` 回传，记入邮件的「自动定的取舍」；`NOTES.md` 和 `tradeoffs` 两边对不上就停下，不重跑驱动脚本。改服务器、线上数据、密钥，plan 与需求或设计文档相悖，安全上拿不准，命中 `autopilot.stopFor` 的，仍然选 `give-up` 交给你；兜底轮数仍受 `--fix-rounds` 限制（默认 1），要让会话有机会再定一轮就加大它，例如 `--fix-rounds 2`。
+**`--autopilot`（默认关闭，无人值守地连续推进时用）。** 评审不收敛，或通过但有「需人工决定」的问题时，不再直接交给你，而是让兜底会话把卡住的点定成取舍：选保住 plan 目标和验收命令的最简方案，写进 plan，并且每一条必须以 `tradeoffs`（`point`、`choice`、`reason`）回传。refine-plan 把它们写进 `refine-report.md` 的「自动定的取舍」一节和邮件（批量时每个规格各列一份）；没有回传取舍的 `rerun` 不算解决，不再评审，交给你。取舍定下后、重新评审之前自动重置评审历史（等同 `--fresh`），旧记录不会再把它判成不收敛。仍然交给你的：会话选了 `give-up`、要改或推翻设计文档或 plan 里已定的决定、真正的安全风险、命中 `.opencode/workflows.json` 的 `autopilot.stopFor` 里的主题（沿用已定的决定、维持现有行为不算，会话把它当取舍自己定；「安全风险」只指会让用户看到范围外的数据、放宽权限、泄露密钥、丢数据或涉及钱）；`autopilot.externalMilestones` 里的里程碑，`refine-and-run --autopilot` 在评审和写代码之前就停下并发邮件。`refine-and-run` 把 `--autopilot` 同时传给 refine-plan 和 run-milestones-auto，「处理好后继续」的命令里也带着它。`run-milestones-auto --autopilot` 管写代码阶段：实现失败交给兜底会话时，实现和审查里的取舍点（审查在同一处反复退回、要为少见窗口新增机制等）由它自己定下，写进里程碑目录的 `NOTES.md`（随里程碑一起提交），同时以 `tradeoffs` 回传，记入邮件的「自动定的取舍」；`NOTES.md` 和 `tradeoffs` 两边对不上就停下，不重跑驱动脚本。改服务器、线上数据、密钥，plan 与需求或设计文档相悖，要改或推翻已定的决定，真正的安全风险，命中 `autopilot.stopFor` 的，仍然选 `give-up` 交给你；审查反复退回的读与读之间的竞态窗口，只要最坏结果是少算或过于保守的报错、不会越权，会话接受它并记为取舍；兜底轮数仍受 `--fix-rounds` 限制（默认 1），要让会话有机会再定一轮就加大它，例如 `--fix-rounds 2`。
 
 **评审不收敛时不再兜底、不再重跑。**「跑满轮次 → 兜底会话补漏 → 从第 1 轮重新评审」可能一直循环下去：每次补漏都让 plan 更长，新的评审又在新加的机制里找到新问题。所以每次交给兜底会话之前、以及每次开始评审之前，refine-plan 先看这份 plan 的评审历史（`.plan-refine-logs/` 里它自上次评审通过、上次 `--fresh` 以来的记录目录）：
 
@@ -194,7 +194,7 @@ auto-milestones --from 76 --to 80 --max 2 --fix-rounds 2
 2. 运行 `refine-and-run --only NN --autopilot`（其余参数原样传过去）：评审、提交 plan、实现、审查、验收、提交并推送；
 3. 成功就做下一个。
 
-停下并发邮件的情况：会话答 `done`（设计文档里没有后续里程碑）、到了 `--to` 或做满 `--max`，退出码 0；下一个里程碑在 `autopilot.externalMilestones` 里，或会话答 `wait`（要等仓库外的团队），退出码 2，已有的 plan 不运行，刚起草的不提交；会话答 `give-up`（分不清下一个是什么、依赖没实现、设计文档相互矛盾、要定产品范围、服务器、密钥、安全或 `autopilot.stopFor` 的事），会话交给你，退出码 1；`refine-and-run` 没完成（它自己已发邮件说明），退出码 1。开始前工作区有已跟踪文件的改动，或在 master/main 上又没带 `--allow-main`，直接拒绝。重跑同一条命令就接着做。
+停下并发邮件的情况：会话答 `done`（设计文档里没有后续里程碑）、到了 `--to` 或做满 `--max`，退出码 0；下一个里程碑在 `autopilot.externalMilestones` 里，或会话答 `wait`（要等仓库外的团队），退出码 2，已有的 plan 不运行，刚起草的不提交；会话答 `give-up`（分不清下一个是什么、依赖没实现、设计文档相互矛盾、要定产品范围、服务器、密钥、真正的安全风险或 `autopilot.stopFor` 的事），会话交给你，退出码 1；`refine-and-run` 没完成（它自己已发邮件说明），退出码 1。开始前工作区有已跟踪文件的改动，或在 master/main 上又没带 `--allow-main`，直接拒绝。重跑同一条命令就接着做。
 
 ### 分层验证与最终验收
 
