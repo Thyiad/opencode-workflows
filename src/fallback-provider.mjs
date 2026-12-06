@@ -4,6 +4,7 @@
 //   opencode   a session on the user's OpenCode service (fallback.mjs), the default
 //   claude     a headless Claude Code round, `claude -p` (claude.mjs)
 //   kimi       a headless Kimi Code round, `kimi -p` (kimi.mjs)
+//   agy        a headless Antigravity CLI round, `agy -p` (agy.mjs)
 //
 // chosen by the user, not by the repository: --fallback-provider, else
 // OPENCODE_WORKFLOWS_FALLBACK_PROVIDER, else FALLBACK_PROVIDER in
@@ -29,6 +30,7 @@
 // false and the prompts say so.
 import { randomUUID } from 'node:crypto'
 import { dirname } from 'node:path'
+import * as agy from './agy.mjs'
 import * as claude from './claude.mjs'
 import {
   SESSION_NOTE, answerSection, handover as opencodeHandover, modelLabel, prepareFallback, runRound as opencodeRound, serverLabel,
@@ -81,20 +83,29 @@ export const PROMPTS = {
     // runKimi() appends its own "## Your answer": the file and its keys.
     answer: () => '',
   },
+  agy: {
+    where: 'This is a headless Antigravity CLI session (`agy -p`), with nobody watching.',
+    takeoverWhere: 'from this computer (`agy -r`) or via Antigravity Remote Control',
+    sessionNote: HEADLESS_NOTE,
+    enforced: false,
+    answer: schemaAnswer,
+  },
 }
 
-export const LABELS = { opencode: 'OpenCode 兜底会话', claude: 'Claude 兜底会话', kimi: 'Kimi 兜底会话' }
+export const LABELS = { opencode: 'OpenCode 兜底会话', claude: 'Claude 兜底会话', kimi: 'Kimi 兜底会话', agy: 'Antigravity 兜底会话' }
 
 // How to reopen a session by hand, and where the user takes it over.
 export const RESUME = {
   opencode: session => `opencode --session ${session.id} ${session.directory}`,
   claude: session => `claude --resume ${session.id}`,
   kimi: session => `kimi -r ${session.id}`,
+  agy: session => `agy -r ${session.id}`,
 }
 export const TAKEOVER_HINTS = {
   opencode: '在已配对的手机 OpenCode App 或电脑上的 OpenCode 打开对应项目，在会话列表里按标题找；终端里也可以 opencode --session <会话 ID> <项目目录>。',
   claude: '在对应的项目目录里运行 claude --resume <会话 ID>；要在手机 Claude App → Code 里接手，先在电脑上加 --remote-control 打开它。',
   kimi: '电脑上在对应的项目目录里运行 kimi -r <会话 ID>，或在 Kimi Code 桌面版的会话列表里打开；手机上先在电脑上运行 kimi rc，再打开它给出的链接。',
+  agy: '在对应的项目目录里运行 agy -r <会话 ID>；要开启远程接管，可加 --remote-control。',
 }
 
 // One headless CLI round behind runRound()'s contract. The first round starts a
@@ -129,22 +140,33 @@ const base = id => ({ id, label: LABELS[id], prompt: PROMPTS[id], resumeCommand:
 // run here. `directory` is the repository the sessions work in.
 export async function prepareProvider({ settings, directory, check = {} }) {
   const id = settings.provider
-  if (id === 'claude' || id === 'kimi') {
-    const cli = id === 'claude' ? claude : kimi
-    const problem = (check[id] ?? (id === 'claude' ? claude.checkClaude : kimi.checkKimi))()
+  if (id === 'claude' || id === 'kimi' || id === 'agy') {
+    const cli = id === 'claude' ? claude : id === 'kimi' ? kimi : agy
+    const checker = id === 'claude' ? claude.checkClaude : id === 'kimi' ? kimi.checkKimi : agy.checkAgy
+    const problem = (check[id] ?? checker)()
+    const run = id === 'claude'
+      ? claude.runClaude
+      : id === 'kimi'
+        ? kimi.runKimi
+        : request => agy.runAgyDecision({ ...request, model: settings.agyModel ?? null, effort: settings.agyEffort ?? null })
+    const describe = id === 'claude'
+      ? 'Claude Code（claude -p）'
+      : id === 'kimi'
+        ? 'Kimi Code（kimi -p）'
+        : `Antigravity CLI（agy -p${settings.agyModel ? `，模型 ${settings.agyModel}` : ''}）`
     return {
       ...base(id), problem: problem ?? null, endpoint: null, settings,
-      describe: id === 'claude' ? 'Claude Code（claude -p）' : 'Kimi Code（kimi -p）',
-      runRound: request => cliRound(id === 'claude' ? claude.runClaude : kimi.runKimi, { ...request, ownIds: id === 'claude' }),
-      // Nothing to summarise before the mail: Claude reopens the session after it,
+      describe,
+      runRound: request => cliRound(run, { ...request, ownIds: id === 'claude' }),
+      // Nothing to summarise before the mail: Claude/agy reopen the session after it,
       // Kimi brings Remote Control up so the mail can carry the phone link.
       handover: async ({ session, logFile }) => {
         if (id === 'kimi') await kimi.prepareHandover(session, session.directory, dirname(logFile))
         return { summary: null, error: null, stopped: true, title: session.title }
       },
-      afterMail: (session, cwd) => (id === 'kimi' || claude.canHandover() ? cli.handover(session, cwd ?? session.directory) : Promise.resolve(0)),
+      afterMail: (session, cwd) => (id === 'kimi' || cli.canHandover() ? cli.handover(session, cwd ?? session.directory) : Promise.resolve(0)),
       sessionLines: ({ session, handedOver = null }) => cli.sessionLines({
-        session, cwd: session.directory, handedOver: Boolean(handedOver) && (id === 'kimi' || claude.canHandover()),
+        session, cwd: session.directory, handedOver: Boolean(handedOver) && (id === 'kimi' || cli.canHandover()),
       }),
     }
   }

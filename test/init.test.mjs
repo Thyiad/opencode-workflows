@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { BEGIN, END, applyPlan, mergeAgentsBlock, mergeGitignore, mergeOpencodeConfig, parseArgs, planInit } from '../src/init.mjs'
+import { BEGIN, END, applyPlan, mergeAgentsBlock, mergeGitignore, parseArgs, planInit } from '../src/init.mjs'
 
 const script = join(resolve(dirname(fileURLToPath(import.meta.url)), '..'), 'src', 'init.mjs')
 
@@ -16,11 +16,11 @@ function tempRepo() {
   return dir
 }
 
-function tempHome(withReviewModel) {
+function tempHome(withConfigEnv) {
   const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'workflows-home-')))
-  if (withReviewModel) {
-    mkdirSync(join(home, '.config', 'opencode'), { recursive: true })
-    writeFileSync(join(home, '.config', 'opencode', 'review-model'), 'openai/example\n')
+  if (withConfigEnv) {
+    mkdirSync(join(home, '.opencode-workflows'), { recursive: true })
+    writeFileSync(join(home, '.opencode-workflows', 'config.env'), 'IMPLEMENTER=opencode:deepseek/deepseek-flash#high\n')
   }
   return home
 }
@@ -58,30 +58,19 @@ test('.gitignore: only the missing log directories are added, line endings kept'
   assert.equal(mergeGitignore(''), '.milestone-logs/\n.plan-refine-logs/\n')
 })
 
-test('opencode.jsonc: missing agents entries are added, existing ones kept, non-JSON left alone', () => {
-  const template = JSON.stringify({ agents: { reviewer: { model: 'r' }, 'plan-reviewer': { model: 'p' } } })
-  const existing = JSON.stringify({ theme: 'dark', agents: { reviewer: { model: 'mine' } } })
-  const merged = JSON.parse(mergeOpencodeConfig(existing, template).text)
-  assert.equal(merged.theme, 'dark')
-  assert.equal(merged.agents.reviewer.model, 'mine')
-  assert.equal(merged.agents['plan-reviewer'].model, 'p')
-  const complete = JSON.stringify({ agents: { reviewer: {}, 'plan-reviewer': {} } })
-  assert.equal(mergeOpencodeConfig(complete, template).text, complete, 'nothing missing, nothing rewritten')
-  assert.equal(mergeOpencodeConfig('{ // comment\n}', template).text, null)
-})
-
 test('plan: a fresh repository gets the template, the log directories and the AGENTS.md block', () => {
   const repo = tempRepo()
   const home = tempHome(true)
   try {
     const { actions, warnings } = planInit(repo, options(), home)
     const labels = actions.filter(action => action.kind === 'write').map(action => action.label.replaceAll('\\', '/'))
-    for (const expected of ['.opencode/commands/auto-milestones.md', '.opencode/commands/implement-plan.md', '.opencode/agents/implementer.md', '.opencode/workflows.json', '.opencode/opencode.jsonc', '.gitignore', 'AGENTS.md']) {
+    for (const expected of ['.opencode/commands/auto-milestones.md', '.opencode/commands/implement-plan.md', '.opencode/agents/implementer.md', '.opencode/workflows.json', '.gitignore', 'AGENTS.md']) {
       assert.ok(labels.includes(expected), expected)
     }
+    assert.ok(!labels.includes('.opencode/opencode.jsonc'), 'opencode.jsonc is no longer generated')
     assert.deepEqual(warnings, [])
     assert.equal(existsSync(join(repo, '.opencode')), false, 'planning writes nothing')
-    assert.ok(planInit(repo, options(), tempHome(false)).warnings.some(warning => warning.includes('review-model')))
+    assert.ok(planInit(repo, options(), tempHome(false)).warnings.some(warning => warning.includes('config.env')))
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }

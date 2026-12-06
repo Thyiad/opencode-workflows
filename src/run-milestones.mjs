@@ -80,10 +80,16 @@
 // the repository's .opencode/workflows.json lists under requiredEnv (for a
 // cross-repository milestone, the target repository's as well).
 import { execFile, spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs'
-import { dirname, join, resolve } from 'node:path'
+import { createHash } from 'node:crypto'
+import { appendFileSync, createWriteStream, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, loadConfig, missingEnv, repoRootOf } from './config.mjs'
+import { DEFAULT_CONFIG_FILE } from './notify-mail.mjs'
+import { checkRoleEngines, formatRole, requireRoleModels, roleSettings, runRoleTurn } from './role-runner.mjs'
+import { readUserConfig } from './user-config.mjs'
+
+export const DEFAULT_REVIEW_ROUNDS = 3
 
 // The repository this run works on: the one of the current directory.
 const root = repoRootOf()
@@ -131,9 +137,10 @@ export function continueSelection(selected, number, restricted) {
   return `--only ${selected.filter(item => Number(item) >= Number(number)).join(',')}`
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const options = { from: null, to: null, only: null, dryRun: false, push: false, allowDirty: false, allowMain: false, resume: false, review: false,
-    report: false, agentTimeoutHours: 6, commandTimeoutMinutes: 45, stallMinutes: 10, stallCpuSeconds: 10 }
+    report: false, agentTimeoutHours: 6, commandTimeoutMinutes: 45, stallMinutes: 10, stallCpuSeconds: 10,
+    notifyConfig: DEFAULT_CONFIG_FILE, implementer: null, codeReviewer: null, agyModel: null, agyEffort: null, reviewRounds: DEFAULT_REVIEW_ROUNDS }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--from') options.from = argv[++index]
@@ -150,6 +157,12 @@ function parseArgs(argv) {
     else if (arg === '--command-timeout-minutes') options.commandTimeoutMinutes = Number(argv[++index])
     else if (arg === '--stall-minutes') options.stallMinutes = Number(argv[++index])
     else if (arg === '--stall-cpu-seconds') options.stallCpuSeconds = Number(argv[++index])
+    else if (arg === '--config' || arg === '--notify-config') options.notifyConfig = resolve(argv[++index])
+    else if (arg === '--implementer') options.implementer = argv[++index]
+    else if (arg === '--code-reviewer') options.codeReviewer = argv[++index]
+    else if (arg === '--agy-model') options.agyModel = argv[++index]
+    else if (arg === '--agy-effort') options.agyEffort = argv[++index]
+    else if (arg === '--review-rounds') options.reviewRounds = Number(argv[++index])
     else throw new Error(`未知参数：${arg}`)
   }
   for (const key of ['from', 'to']) {
@@ -157,6 +170,7 @@ function parseArgs(argv) {
   }
   if (options.only !== null) parseNumberSpec(options.only)
   if (options.from !== null && options.to !== null && Number(options.from) > Number(options.to)) throw new Error('--from 不能大于 --to')
+  if (!Number.isInteger(options.reviewRounds) || options.reviewRounds < 1) throw new Error('--review-rounds 需要正整数')
   for (const key of ['agentTimeoutHours', 'commandTimeoutMinutes', 'stallMinutes', 'stallCpuSeconds']) {
     if (!Number.isFinite(options[key]) || options[key] <= 0) throw new Error(`--${key} 需要正数`)
   }
@@ -369,24 +383,6 @@ export function acceptanceCommands(planText) {
   return commands
 }
 
-export function agentModels(repo, names) {
-  const opencode = process.env.OPENCODE_BIN || 'opencode'
-  const args = ['debug', 'agents', '--standalone']
-  const windows = process.platform === 'win32'
-  const result = spawnSync(windows ? windowsShellCommand(opencode, args) : opencode, windows ? [] : args, {
-    cwd: repo, encoding: 'utf8', shell: windows, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
-  })
-  if (result.status !== 0) throw new Error(`无法读取 OpenCode agent 配置：${result.error?.message ?? result.stderr.trim()}`)
-  const agents = JSON.parse(result.stdout)
-  const models = {}
-  for (const name of names) {
-    const model = agents.find(agent => agent.id === name)?.model
-    if (!model?.providerID || !model.id) throw new Error(`找不到 ${name} 的模型。请检查 OpenCode agent 配置和它引用的模型文件。`)
-    models[name] = `${model.providerID}/${model.id}${model.variant ? `#${model.variant}` : ''}`
-  }
-  return models
-}
-
 // The top-level `key: value` scalars of a Markdown file's YAML frontmatter and
 // the body after it. Enough for the keys the runner reads (agent, model).
 export function splitFrontmatter(text) {
@@ -493,6 +489,168 @@ export function validationNote() {
     'After the agent exits, run-milestones executes EVERY plan acceptance command in order and refuses to commit on failure. STATUS alone is review approval, not a successful delivery. Do not edit the plan, weaken tests, or remove commands to reduce validation time.',
     '',
   ].join('\n')
+}
+
+export function parseReviewVerdict(text) {
+  const first = String(text ?? '').split(/\r?\n/u).map(line => line.trim()).find(Boolean) ?? ''
+  const bare = first.replace(/^[#*`_~\s]+|[#*`_~\s:：]+$/gu, '')
+  return bare === 'APPROVED' || bare === 'CHANGES_REQUESTED' ? bare : null
+}
+
+export function externalImplementPrompt({ basePrompt, spec, round, maxReviewRounds, reviewFile = null }) {
+  const lines = [
+    basePrompt.trim(),
+    '',
+    '## External Review Handoff (managed by run-milestones)',
+    '',
+    `- This run uses an external independent reviewer orchestrated by \`run-milestones\` (round ${round} of at most ${maxReviewRounds}).`,
+    `- Do NOT invoke any \`reviewer\` subagent and do NOT write \`${spec}/STATUS\`.`,
+    '- Complete the implementation (or fixes for this round), run impact-scoped validation (targeted tests / typecheck / build as needed), and then end your response cleanly.',
+    '- After you exit, `run-milestones` automatically runs the independent code reviewer, feeds any blocking findings back to you on the next round, writes `STATUS` once approved, and executes every acceptance command before committing.',
+    '- Do not commit, push, or edit `plan.md`.',
+  ]
+  if (round > 1 && reviewFile) {
+    lines.push(
+      '',
+      `## Independent Review Feedback From Round ${round - 1}`,
+      '',
+      `Read \`${reviewFile}\` in full. Fix every blocking issue it reports (if a defect family repeats, fix the common root cause and add systematic regression coverage), re-run affected validation checks, and then end your response.`,
+    )
+  }
+  return `${lines.join('\n')}\n`
+}
+
+export function externalCodeReviewPrompt({ spec, round, maxReviewRounds, previousReviews = [] }) {
+  const lines = [
+    `# Independent Code Review, round ${round} of at most ${maxReviewRounds}`,
+    '',
+    `Milestone directory: \`${spec}\``,
+    `Plan: \`${spec}/plan.md\``,
+    'Shared rules: `specs/00-conventions.md`',
+    'Final acceptance owner: run-milestones.',
+    '',
+    'Inspect the actual repository yourself (staged and unstaged diffs, plus untracked files). Do not trust summaries.',
+    ...(previousReviews.length > 0 ? [
+      '',
+      'Earlier review rounds (oldest first; verify previous blocking issues and watch for repeating defect families):',
+      ...previousReviews.map(file => `- \`${file}\``),
+    ] : []),
+    '',
+    'Do NOT modify, create, or delete any file in the repository.',
+    'Follow your review instructions strictly: your response MUST begin with a single verdict line (`APPROVED` or `CHANGES_REQUESTED`).',
+  ]
+  return `${lines.join('\n')}\n`
+}
+
+function repoTreeSnapshot(cwd) {
+  const status = spawnSync('git', ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'], { cwd, encoding: 'utf8', windowsHide: true })
+  const entries = (status.stdout ?? '').split('\0').filter(Boolean)
+  const files = new Map()
+  for (const entry of entries) {
+    const rel = entry.slice(3)
+    if (!rel || rel.startsWith('.milestone-logs/') || rel.startsWith('.plan-refine-logs/')) continue
+    const full = join(cwd, rel)
+    if (!existsSync(full)) { files.set(rel, 'deleted'); continue }
+    try {
+      if (statSync(full).isFile()) files.set(rel, createHash('sha256').update(readFileSync(full)).digest('hex'))
+    } catch { /* ignore unreadable */ }
+  }
+  return files
+}
+
+function diffSnapshots(before, after) {
+  const names = new Set([...before.keys(), ...after.keys()])
+  return [...names].filter(name => before.get(name) !== after.get(name)).sort()
+}
+
+// External multi-engine Implement <-> Code Review loop for one milestone.
+export async function runMilestoneExternal({
+  milestone, target, options, roles, command, resume = { resuming: false, review: false },
+  changes = '', previousLog = null, logFile, logsDirPath = logsDir,
+  runTurn = runRoleTurn, log = text => process.stdout.write(text), now = () => Date.now(),
+}) {
+  const started = now()
+  const timeoutMs = options.agentTimeoutHours * 3_600_000
+  const maxRounds = options.reviewRounds ?? DEFAULT_REVIEW_ROUNDS
+  const implementerAgent = command?.agent || 'implementer'
+  const implementerFile = join(target.cwd, '.opencode', 'agents', `${implementerAgent}.md`)
+  const reviewerFile = join(target.cwd, '.opencode', 'agents', 'reviewer.md')
+  const baseCommandPrompt = command?.prompt ?? `Implement \`${target.spec}/plan.md\` according to \`specs/00-conventions.md\`.`
+  mkdirSync(logsDirPath, { recursive: true })
+  writeFileSync(logFile, `# run-milestones external loop (${milestone.name})\n# implementer: ${formatRole(roles.implementer)}\n# code-reviewer: ${formatRole(roles.codeReviewer)}\n\n`)
+
+  const previousReviews = []
+  let lastReviewFile = null
+  for (let round = 1; round <= maxRounds; round += 1) {
+    if (!(round === 1 && resume.review)) {
+      log(`\n→ 第 ${round}/${maxRounds} 轮实现${round > 1 ? '/修复' : ''}（${formatRole(roles.implementer)}）……\n`)
+      let prompt = externalImplementPrompt({
+        basePrompt: baseCommandPrompt + unattendedNote() + validationNote(),
+        spec: target.spec, round, maxReviewRounds: maxRounds, reviewFile: lastReviewFile,
+      })
+      if (round === 1 && resume.resuming) {
+        prompt += resumeNote({ spec: target.spec, changes, previousLog, review: false })
+      }
+      const implLog = join(logsDirPath, `${milestone.name}-round-${round}-implementer.log`)
+      appendFileSync(logFile, `round ${round} implementer (${roles.implementer.provider}): ${implLog}\n`)
+      const turn = await runTurn({
+        role: roles.implementer, agentName: implementerAgent, agentFile: implementerFile,
+        roleLabel: implementerAgent, readOnly: false,
+        prompt, cwd: target.cwd, logFile: implLog, timeoutMs,
+        title: `${milestone.name} impl R${round}`, addDirs: lastReviewFile ? [dirname(lastReviewFile)] : [], onChild: trackRoot,
+      })
+      if (turn.timedOut) return { ok: false, timedOut: true, agentMs: now() - started, error: `implementer 超过 ${options.agentTimeoutHours} 小时没有结束，已终止。` }
+      if (turn.error || turn.code !== 0) return { ok: false, timedOut: false, agentMs: now() - started, error: turn.error ?? `implementer 以退出码 ${turn.code} 结束。` }
+    } else {
+      log('从独立审查继续：工作区里的改动作为本里程碑已完成的实现，直接进入外部代码审查。\n')
+    }
+
+    log(`\n→ 第 ${round}/${maxRounds} 轮独立代码审查（${formatRole(roles.codeReviewer)}）……\n`)
+    const reviewPrompt = externalCodeReviewPrompt({
+      spec: target.spec, round, maxReviewRounds: maxRounds,
+      previousReviews: previousReviews.map(file => relative(target.cwd, file).split(sep).join('/')),
+    })
+    const reviewFile = join(logsDirPath, `${milestone.name}-round-${round}-review.md`)
+    let reviewText = ''
+    let reviewError = null
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const beforeReview = repoTreeSnapshot(target.cwd)
+      const reviewLog = join(logsDirPath, `${milestone.name}-round-${round}-reviewer${attempt > 1 ? `-retry${attempt}` : ''}.log`)
+      appendFileSync(logFile, `round ${round} reviewer (${roles.codeReviewer.provider}): ${reviewLog}\n`)
+      const turn = await runTurn({
+        role: roles.codeReviewer, agentName: 'reviewer', agentFile: reviewerFile,
+        roleLabel: 'code-reviewer', readOnly: true,
+        prompt: reviewPrompt, cwd: target.cwd, logFile: reviewLog, timeoutMs,
+        title: `${milestone.name} review R${round}`, addDirs: previousReviews.length ? [logsDirPath] : [], onChild: trackRoot,
+      })
+      const mutated = diffSnapshots(beforeReview, repoTreeSnapshot(target.cwd))
+      if (mutated.length > 0) {
+        reviewError = `只读代码审查员（第 ${round} 轮）改动了文件：${mutated.join('、')}`
+        break
+      }
+      if (turn.timedOut) return { ok: false, timedOut: true, agentMs: now() - started, error: `code-reviewer 超过 ${options.agentTimeoutHours} 小时没有结束，已终止。` }
+      if (turn.error) {
+        if (attempt === 1) { log(`⚠ 第 ${round} 轮代码审查失败（${turn.error}），重试一次……\n`); continue }
+        reviewError = `第 ${round} 轮代码审查失败：${turn.error}`
+        break
+      }
+      reviewText = String(turn.output ?? '').trim()
+      if (parseReviewVerdict(reviewText)) { reviewError = null; break }
+      if (attempt === 1) { log(`⚠ 第 ${round} 轮代码审查未以 APPROVED / CHANGES_REQUESTED 开头，重试一次……\n`); continue }
+      reviewError = `第 ${round} 轮代码审查没有给出有效结论（首行不是 APPROVED 或 CHANGES_REQUESTED）`
+    }
+    if (reviewText) writeFileSync(reviewFile, `${reviewText}\n`)
+    if (reviewError) return { ok: false, timedOut: false, agentMs: now() - started, error: reviewError }
+    previousReviews.push(reviewFile)
+    lastReviewFile = reviewFile
+    const verdict = parseReviewVerdict(reviewText)
+    log(`✓ 第 ${round} 轮代码审查结论：${verdict}（${reviewFile}）\n`)
+    if (verdict === 'APPROVED') {
+      writeFileSync(join(target.cwd, target.spec, 'STATUS'), 'APPROVED\n')
+      return { ok: true, timedOut: false, rounds: round, agentMs: now() - started, reviewFile }
+    }
+  }
+  return { ok: false, timedOut: false, agentMs: now() - started, error: `独立代码审查 ${maxRounds} 轮后仍未通过（最新审查见 ${lastReviewFile}）。` }
 }
 
 // 2.0.18 is the version the workflow was verified with; earlier v2 releases
@@ -1051,8 +1209,17 @@ async function main() {
   if (milestones.length === 0) fail('没有匹配的里程碑。')
   selection = { numbers: milestones.map(item => item.number), restricted: Boolean(options.only || options.to) }
 
+  let roles
+  try {
+    roles = roleSettings({
+      flags: { implementer: options.implementer, codeReviewer: options.codeReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort },
+      user: readUserConfig(options.notifyConfig),
+    })
+  } catch (error) { fail(error.message, null, false) }
+
   const plan = milestones.map(item => ({ ...item, target: targetOf(item) })).map(item => ({ ...item, status: statusOf(item) }))
   process.stdout.write(`分支：${branch}\n`)
+  process.stdout.write(`执行引擎：implementer = ${formatRole(roles.implementer)}，code-reviewer = ${formatRole(roles.codeReviewer)}（最多 ${options.reviewRounds} 轮审查）\n`)
   for (const item of plan) {
     const where = item.target.cross ? `  → ${item.target.cwd} ${item.target.spec}` : ''
     process.stdout.write(`  ${item.name}  ${{ done: '✓ 已完成', 'approved-uncommitted': '… 已审查通过，待验收提交', pending: '· 待执行' }[item.status]}${where}\n`)
@@ -1067,17 +1234,11 @@ async function main() {
   if (unusablePlans.length > 0) fail(`这些里程碑的验收命令无法使用，请先修改 plan.md：\n${unusablePlans.join('\n')}`, null, false)
   if (options.dryRun) return
 
-  const opencodeVersionCommand = process.platform === 'win32'
-    ? windowsShellCommand(opencode, ['--version'])
-    : opencode
-  const opencodeVersion = spawnSync(opencodeVersionCommand, process.platform === 'win32' ? [] : ['--version'], {
-    encoding: 'utf8', shell: process.platform === 'win32', windowsHide: true,
-  })
-  if (opencodeVersion.status !== 0) {
-    fail(`找不到 opencode 命令行（${opencode}）。请先安装 opencode CLI，或用 OPENCODE_BIN 指定路径。`)
-  }
-  if (!opencodeVersionSupported(opencodeVersion.stdout)) {
-    fail(`opencode 版本过低（${opencodeVersion.stdout.trim()}），需要 ${MIN_OPENCODE_VERSION.join('.')} 或更高。请运行 opencode upgrade。`)
+  if (plan.some(entry => entry.status === 'pending')) {
+    const modelProblems = requireRoleModels([['IMPLEMENTER', roles.implementer], ['CODE_REVIEWER', roles.codeReviewer]])
+    if (modelProblems.length > 0) fail(modelProblems.join('\n'), null, false)
+    const engineProblems = checkRoleEngines([roles.implementer, roles.codeReviewer])
+    if (engineProblems.length > 0) fail(engineProblems.join('\n'), null, false)
   }
   let config
   try { config = loadConfig(root) } catch (error) { fail(error.message) }
@@ -1139,39 +1300,17 @@ async function main() {
       if (dirty && !options.allowDirty && !resume.resuming) {
         fail(`工作区有未提交的改动，无法开始 ${milestone.name}。确认这些改动属于本里程碑后加 --allow-dirty 继续，否则先处理掉。`, milestone, false)
       }
-      // The target repository's own .opencode: opencode runs with the target
-      // as its working directory, which also selects the project.
       const commandFile = join(target.cwd, '.opencode', 'commands', 'implement-plan.md')
-      if (!existsSync(commandFile)) fail(`找不到 opencode 命令文件：${commandFile}`, milestone, false)
-      const command = expandCommand(readFileSync(commandFile, 'utf8'), target.spec)
-      if (!command.agent) fail(`${commandFile} 的 frontmatter 没有写 agent。`, milestone, false)
-      // `opencode run --agent` keeps the session's default model instead of the
-      // agent's own, so the model is passed explicitly (command first, as in OpenCode).
-      let model = command.model
-      if (!model) {
-        try { model = agentModels(target.cwd, [command.agent])[command.agent] }
-        catch (error) { fail(error.message, milestone, false) }
-      }
-      let prompt = command.prompt + unattendedNote() + validationNote()
-      if (resume.resuming) {
-        prompt += resumeNote({ spec: target.spec, changes, previousLog: previousLogOf(milestone.name, logFile), review: resume.review })
-        process.stdout.write(resume.review
-          ? '从独立审查继续：工作区里的改动作为本里程碑已完成的实现，agent 直接进入 review。\n'
-          : '继续上次中断的实现：工作区里的改动作为本里程碑的半成品交给 agent。\n')
-      }
-      const agentStarted = Date.now()
-      const agentArgs = ['run', '--standalone', '--agent', command.agent, '--model', model, '--title', milestone.name]
-      const agentCommand = process.platform === 'win32' ? windowsShellCommand(opencode, agentArgs) : opencode
-      const agent = await run(agentCommand, process.platform === 'win32' ? [] : agentArgs,
-        { logFile, cwd: target.cwd, shell: process.platform === 'win32', input: prompt,
-          timeoutMs: options.agentTimeoutHours * 3_600_000, watch: 'agent', stall })
-      agentMs = Date.now() - agentStarted
-      stalls += agent.stalls
-      if (agent.timedOut) finish('timeout', `opencode 超过 ${options.agentTimeoutHours} 小时没有结束，已终止。`)
-      if (agent.code !== 0) finish('failed', `opencode 以退出码 ${agent.code} 结束。`)
-      if (statusOf(milestone) !== 'approved-uncommitted') {
-        finish('failed', `${target.spec}/STATUS 没有写入 APPROVED：实现或审查没有完成，看日志了解原因。`)
-      }
+      const command = existsSync(commandFile)
+        ? expandCommand(readFileSync(commandFile, 'utf8'), target.spec)
+        : { agent: 'implementer', model: null, prompt: `Implement \`${target.spec}/plan.md\` according to \`specs/00-conventions.md\`.` }
+      const implAgent = command.agent || 'implementer'
+      const external = await runMilestoneExternal({
+        milestone, target, options, roles, command: { ...command, agent: implAgent }, resume, changes,
+        previousLog: previousLogOf(milestone.name, logFile), logFile, logsDirPath: logsDir,
+      })
+      agentMs = external.agentMs
+      if (!external.ok) finish(external.timedOut ? 'timeout' : 'failed', external.error)
     } else {
       process.stdout.write('审查已通过，直接重新验收。\n')
     }

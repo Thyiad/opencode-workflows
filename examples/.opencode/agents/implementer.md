@@ -2,7 +2,7 @@
 description: Implement an approved milestone plan and automatically iterate with independent review until approved
 mode: primary
 
-model: deepseek/deepseek-flash#high
+# Model & engine: configured centrally in ~/.opencode-workflows/config.env (IMPLEMENTER).
 
 # OpenCode v2 permission rules: the LAST matching rule wins, so the catch-all
 # deny comes first and the exceptions follow it.

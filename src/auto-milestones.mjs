@@ -62,8 +62,8 @@ export const USAGE = `用法：auto-milestones [选项]
   --to <编号>                   做到这个编号为止
   --max <n>                     本次最多做几个里程碑（默认 0 = 不限）
   --dry-run                     只显示下一步要做什么
-  --fallback-provider <名字>、--fallback-model <provider/model>、--opencode-server <url>、--fallback-timeout-minutes <n>（默认 ${DEFAULT_TIMEOUT_MINUTES}）
-                                起草会话的设置，也原样传给 refine-and-run
+  --fallback-provider <名字>、--fallback-model <模型>、--opencode-server <url>、--fallback-timeout-minutes <n>（默认 ${DEFAULT_TIMEOUT_MINUTES}）
+                                起草会话的设置（opencode/claude/kimi/agy），也原样传给 refine-and-run
   --config <文件>               用户配置（邮件和兜底，默认 ~/.opencode-workflows/config.env），也传给 refine-and-run；旧名 --notify-config 仍可用
   --no-handover                 起草要你决定时，不让会话整理交接摘要；也传给 refine-and-run
   -h, --help                    显示本说明
@@ -75,11 +75,11 @@ export const USAGE = `用法：auto-milestones [选项]
 
 // Ours, and given to refine-and-run as well: option → whether it takes a value.
 const SHARED = new Map([['--fallback-provider', true], ['--fixer', true], ['--fallback-model', true], ['--opencode-server', true], ['--fallback-timeout-minutes', true],
-  ['--config', true], ['--notify-config', true], ['--no-handover', false]])
+  ['--agy-model', true], ['--agy-effort', true], ['--config', true], ['--notify-config', true], ['--no-handover', false]])
 
 export function parseArgs(argv) {
   const options = { from: null, to: null, max: 0, dryRun: false, help: false, handover: true, fallbackModel: null, opencodeServer: null,
-    fallbackProvider: null, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, notifyConfig: DEFAULT_CONFIG_FILE, passArgs: [] }
+    fallbackProvider: null, agyEffort: null, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, notifyConfig: DEFAULT_CONFIG_FILE, passArgs: [] }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => {
@@ -98,6 +98,7 @@ export function parseArgs(argv) {
       const pair = SHARED.get(arg) ? [arg, value()] : [arg]
       if (arg === '--fallback-provider' || arg === '--fixer') options.fallbackProvider = pair[1]
       if (arg === '--fallback-model') options.fallbackModel = pair[1]
+      if (arg === '--agy-effort') options.agyEffort = pair[1]
       if (arg === '--opencode-server') options.opencodeServer = pair[1]
       if (arg === '--fallback-timeout-minutes') options.fallbackTimeoutMinutes = Number(pair[1])
       if (arg === '--config' || arg === '--notify-config') { options.notifyConfig = resolve(pair[1]); pair[1] = options.notifyConfig }
@@ -374,7 +375,7 @@ function createDeps(options, config, mailConfig) {
     if (fallback) return fallback
     try {
       const settings = fallbackSettings({
-        flags: { provider: options.fallbackProvider, model: options.fallbackModel, server: options.opencodeServer }, user: readUserConfig(options.notifyConfig),
+        flags: { provider: options.fallbackProvider, model: options.fallbackModel, server: options.opencodeServer, agyEffort: options.agyEffort }, user: readUserConfig(options.notifyConfig),
       })
       fallback = await prepareProvider({ settings, directory: root })
       if (!fallback.problem) process.stdout.write(`起草会话：${fallback.describe}（${fallback.label}，${settings.providerSource}）\n`)

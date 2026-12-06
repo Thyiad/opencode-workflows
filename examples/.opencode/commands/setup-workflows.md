@@ -29,7 +29,7 @@ Read, with your file tools: the package manifests and lockfile (package manager,
 - Replace the package-manager and test-command permissions (`pnpm`, `npm`, ...) with the ones this repository uses, and add the commands its acceptance steps need. Keep the catch-all `deny` first; allow nothing the milestone runner does not need; never allow dev servers, watch modes or publishing.
 - Update the list of documents the agents must read to match the repository's real documents.
 - Make `plan-editor` deny edits to every path in `protectedDocs`.
-- Do not change any `model` setting.
+- Do not add any `model` setting to agent files (all role engines and models live in `~/.opencode-workflows/config.env`).
 
 # 5. Adapt `AGENTS.md`
 
@@ -38,7 +38,6 @@ Edit only OUTSIDE the `opencode-workflows` markers; the block itself is maintain
 # 6. Check
 
 - `.opencode/workflows.json` is valid JSON.
-- Run `opencode debug agents --standalone` and confirm every agent still loads.
 - Run `run-milestones --dry-run` and confirm it lists the milestones.
 - If `specs/00-conventions.md` is missing, say so: do not invent shared conventions, offer to draft them from what you found.
 

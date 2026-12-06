@@ -98,12 +98,13 @@ import {
   recordSession, runId as newRunId, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
 } from './fallback.mjs'
 import { PROMPTS, prepareProvider } from './fallback-provider.mjs'
+import { checkRoleEngines, formatRole, requireRoleModels, roleModelId, roleSettings, runRoleTurn } from './role-runner.mjs'
 import { readUserConfig } from './user-config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { tradeoffLines, tradeoffReportSection, tradeoffsOf } from './tradeoffs.mjs'
 import {
-  MILESTONE_NUMBER, MIN_OPENCODE_VERSION, acceptanceCommands, agentModels, crossRepoTarget, expandCommand, formatDuration, installInterruptHandler, listMilestones,
-  milestoneTitle, opencodeVersionSupported, parseNumberSpec, readProcessTable, run, selectMilestones, splitFrontmatter, stoppedNote, trackCancel, windowsShellCommand,
+  MILESTONE_NUMBER, acceptanceCommands, crossRepoTarget, formatDuration, installInterruptHandler, listMilestones,
+  milestoneTitle, parseNumberSpec, readProcessTable, selectMilestones, splitFrontmatter, stoppedNote, trackCancel, trackRoot,
 } from './run-milestones.mjs'
 
 // The current directory's repository: paths are shown relative to it.
@@ -152,8 +153,12 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --agent-timeout-hours <n>     opencode 运行的超时，默认 6
   --stall-minutes <n>           看门狗：多少分钟没有进展算卡住，默认 10
   --stall-cpu-seconds <n>       看门狗：这段时间内 CPU 增长低于多少秒算没有进展，默认 10
-  --config <文件>               用户配置（邮件和兜底），默认 ~/.opencode-workflows/config.env；旧名 --notify-config 仍可用
-  --fallback-provider <名字>    这次用谁兜底：opencode、claude 或 kimi（优先级见下）；旧名 --fixer 仍可用
+  --config <文件>               用户配置（邮件、兜底和角色引擎），默认 ~/.opencode-workflows/config.env；旧名 --notify-config 仍可用
+  --plan-editor <引擎[:模型]>   plan-editor 引擎：opencode（默认）或 agy（如 agy:gemini-4-neon-high）；平时写在 config.env 的 PLAN_EDITOR
+  --plan-reviewer <引擎[:模型]> plan-reviewer 引擎：opencode（默认）或 agy（如 agy:gemini-4-neon-xhigh）；平时写在 config.env 的 PLAN_REVIEWER
+  --agy-model <模型>            agy 角色未写 :模型 时的默认模型（config.env 的 AGY_MODEL）
+  --agy-effort <档位>           agy 角色的 --effort（low|medium|high|xhigh|max，config.env 的 AGY_EFFORT）
+  --fallback-provider <名字>    这次用谁兜底：opencode、claude、kimi 或 agy（优先级见下）；旧名 --fixer 仍可用
   --fix-rounds <n>              评审需要处理时，最多几轮兜底会话（默认 1；0 = 不交给兜底会话，只发邮件）
   --fallback-timeout-minutes <n>  一轮兜底的时间上限，默认 ${DEFAULT_TIMEOUT_MINUTES}；旧名 --claude-timeout-minutes 仍可用
   --fallback-model <provider/model>  兜底会话的模型（优先级见下）
@@ -209,6 +214,7 @@ export function parseArgs(argv) {
   const options = { spec: null, maxRounds: DEFAULT_MAX_ROUNDS, maxTotalRounds: DEFAULT_MAX_TOTAL_ROUNDS, maxGrowth: DEFAULT_MAX_GROWTH, fresh: false, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
     fixRounds: 1, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackProvider: null, fallbackModel: null, opencodeServer: null, deprecated: [],
+    planEditor: null, planReviewer: null, agyModel: null, agyEffort: null,
     handover: true, acceptDecisions: false, autopilot: false, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -229,6 +235,10 @@ export function parseArgs(argv) {
     else if (arg === '--stall-minutes') options.stallMinutes = Number(value())
     else if (arg === '--stall-cpu-seconds') options.stallCpuSeconds = Number(value())
     else if (arg === '--config' || arg === '--notify-config') options.notifyConfig = resolve(value())
+    else if (arg === '--plan-editor') options.planEditor = value()
+    else if (arg === '--plan-reviewer') options.planReviewer = value()
+    else if (arg === '--agy-model') options.agyModel = value()
+    else if (arg === '--agy-effort') options.agyEffort = value()
     else if (arg === '--fallback-provider') options.fallbackProvider = value()
     else if (arg === '--fixer') {
       options.fallbackProvider = value()
@@ -1284,7 +1294,7 @@ function fail(message) {
 // The plan, its repository, documents and models, checked; shared by the full
 // run, the batch and --start. Throws, so a batch can record one bad spec and go
 // on; the callers turn it into a failure.
-function prepare(options) {
+function prepare(options, roles = roleSettings({ flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort }, user: readUserConfig(options.notifyConfig) })) {
   const { repo, spec, placeholder } = locate(options.spec)
   const shown = displaySpec(repo, spec)
   if (existsSync(join(repo, spec, 'STATUS'))) throw new Error(`${shown}/STATUS 已存在：这个规格已经实现过，不再改它的 plan。`)
@@ -1299,11 +1309,12 @@ function prepare(options) {
     return rel
   })
   const commandFile = join(repo, '.opencode', 'commands', `${COMMAND}.md`)
-  if (!existsSync(commandFile)) throw new Error(`找不到 opencode 命令文件：${commandFile}`)
-  const command = splitFrontmatter(readFileSync(commandFile, 'utf8'))
-  const editor = command.fields.agent
-  if (!editor) throw new Error(`${commandFile} 的 frontmatter 没有写 agent。`)
-  const models = agentModels(repo, [editor, REVIEWER])
+  const command = existsSync(commandFile) ? splitFrontmatter(readFileSync(commandFile, 'utf8')) : { fields: {} }
+  const editor = command.fields.agent || 'plan-editor'
+  const models = {
+    [editor]: roleModelId(roles.planEditor),
+    [REVIEWER]: roleModelId(roles.planReviewer),
+  }
   const preflight = options.dryRun || options.start
   const planSize = preflight ? loadConfig(repo).planSize : repoPlanSize(repo)
   const bytes = documentBytes([`${spec}/plan.md`], repo)
@@ -1313,7 +1324,7 @@ function prepare(options) {
   }
   const planText = readFileSync(join(repo, spec, 'plan.md'), 'utf8')
   return {
-    repo, spec, shown, placeholder, also, documents: documentsInScope(spec, also), editor, models, commandFile,
+    repo, spec, shown, placeholder, also, documents: documentsInScope(spec, also), editor, models, roles, commandFile,
     title: milestoneTitle(planText, basename(spec)), check: acceptanceCheck(planText),
     planSize, sizeText: planSizeText(spec, bytes, planSize),
   }
@@ -1322,13 +1333,13 @@ function prepare(options) {
 // The header of one run: the spec, the documents in scope, the models and the
 // acceptance check, as they are printed before the run and by --dry-run.
 function scopeLines(options, prepared) {
-  const { repo, shown, placeholder, documents, editor, models, title, check } = prepared
+  const { repo, shown, placeholder, documents, editor, roles, title, check } = prepared
   return [
     `规格：${title}（${shown}${placeholder ? `，占位 ${placeholder}` : ''}）`,
     ...(repo === realpathSync.native(root) ? [] : [`仓库：${repo}（用它自己的 .opencode）`]),
     '范围内的文档：',
     ...documents.map(document => `  ${document}`),
-    `opencode：/${COMMAND}，${editor}（${models[editor]}）调用 ${REVIEWER}（${models[REVIEWER]}）`,
+    `执行引擎：${editor}（${formatRole(roles.planEditor)}）↔ ${REVIEWER}（${formatRole(roles.planReviewer)}）`,
     `最多 ${options.maxRounds} 轮评审`,
     `文档增长上限：${growthLimitText(options.maxGrowth)}`,
     prepared.sizeText,
@@ -1339,66 +1350,206 @@ function scopeLines(options, prepared) {
 
 const growthLimitText = maxGrowth => (maxGrowth > 0 ? `每份文档自上次通过（或 --fresh）以来最多增长 ${maxGrowth}%（--max-growth）` : '不限（--max-growth 0）')
 
-// One unattended run of one plan: opencode does the work in its own session,
-// this script guards it, writes the report and returns a summary for the mail.
-async function refineOnce(options, prepared) {
-  const { repo, spec, shown, documents, editor, models, commandFile, title } = prepared
-  process.stdout.write(`${scopeLines(options, prepared).join('\n')}\n`)
-  const opencode = process.env.OPENCODE_BIN || 'opencode'
-  const started = new Date()
+export function externalPlanReviewPrompt({ round, maxRounds, spec, documents, checkText, sizeText, runDirRel }) {
+  const lines = [
+    `# Plan review, round ${round} of at most ${maxRounds}`,
+    '',
+    `Milestone directory: \`${spec}\``,
+    'Documents in scope (review these; the editor may change only these):',
+    ...documents.map(doc => `- \`${doc}\``),
+    'Shared rules: `specs/00-conventions.md`',
+    '',
+    '## Milestone runner pre-review check',
+    '',
+    `验收命令：${checkText}`,
+    sizeText,
+    '',
+  ]
+  if (round > 1) {
+    lines.push('Read these earlier reviews and responses before you start (oldest first):', '')
+    for (let earlier = 1; earlier < round; earlier += 1) {
+      lines.push(`- \`${runDirRel}/round-${earlier}-review.md\``)
+      lines.push(`- \`${runDirRel}/round-${earlier}-response.md\``)
+    }
+    lines.push('')
+  }
+  lines.push(
+    `Number your issues R${round}-1, R${round}-2, …, and follow the output format in your instructions exactly: the first line of your response is the verdict (\`APPROVED\` or \`CHANGES_REQUESTED\`).`,
+    ...(round > 1 ? ['Mark a blocking issue that continues an earlier blocking issue with `[延续 R<k>-<m>]` right after its number, as your instructions say.'] : []),
+    ...(round === maxRounds ? ['This is the last round: whatever you list as blocking goes to the user unresolved.'] : []),
+    '',
+    'Do not edit any file. Return only the review text directly.',
+  )
+  return lines.join('\n')
+}
+
+export function externalPlanRevisePrompt({ round, spec, documents, runDirRel }) {
+  return [
+    `# Task: revise (round ${round})`,
+    '',
+    `Milestone directory: \`${spec}\``,
+    `Read the review in \`${runDirRel}/round-${round}-review.md\`, then inspect the documents in scope and the repository as needed.`,
+    'You may edit ONLY these documents in scope (never touch any other file, never run git commit/push, and never run `refine-plan` commands):',
+    ...documents.map(doc => `- \`${doc}\``),
+    '',
+    'Follow the rules and `# Task: revise` output format in your instructions.',
+    `Do NOT write \`${runDirRel}/round-${round}-response.md\` yourself: return your complete Chinese response (\`## 处理结果\`, \`## 采纳的非阻塞建议\`, \`## 本轮规模\`) directly as your final message; the wrapper saves it verbatim.`,
+  ].join('\n')
+}
+
+export function externalPlanReportPrompt({ spec, documents, runDirRel, rounds }) {
+  return [
+    '# Task: report',
+    '',
+    `Milestone directory: \`${spec}\``,
+    'Do NOT edit any file in the repository.',
+    `Read the diff in \`${runDirRel}/changes.diff\` (or compare \`${runDirRel}/baseline/<doc>\` with current documents) and every round's records:`,
+    ...documents.map(doc => `- Document in scope: \`${doc}\``),
+    ...rounds.flatMap(n => [
+      `- \`${runDirRel}/round-${n}-review.md\``,
+      ...(n < rounds.length ? [`- \`${runDirRel}/round-${n}-response.md\``] : []),
+    ]),
+    '',
+    'Follow `# Task: report` in your instructions and return ONLY the report body (`## 概要`, `## 改动明细`, `## 未采纳的问题`, `## 需要你决定的问题`, `## 建议重点复核`) in Chinese as your final message; the wrapper saves it to `report-body.md`.',
+  ].join('\n')
+}
+
+// External multi-engine plan refine loop: this script runs startRun / checkRound /
+// finishRun itself and dispatches each reviewer/editor turn to its configured
+// engine (`agy` or `opencode`). Used whenever either role is non-opencode or
+// carries an explicit `:model` override.
+export async function refineExternal({ options, prepared, runTurn = runRoleTurn, log = text => process.stdout.write(text), now = () => new Date() }) {
+  const { repo, spec, shown, documents, editor, models, roles, title } = prepared
+  log(`${scopeLines(options, prepared).join('\n')}\n`)
+  const started = now()
   mkdirSync(join(repo, LOGS), { recursive: true })
-  const previousRunNames = new Set(readdirSync(join(repo, LOGS)))
   const logFile = join(repo, LOGS, `${basename(spec)}-${started.toISOString().replace(/[:.]/gu, '-')}.runner.log`)
+  writeFileSync(logFile, `# refine-plan external loop (${spec})\n\n`)
   const inRepo = path => displaySpec(repo, repoPath(path, repo))
-  process.stdout.write(`运行日志：${inRepo(logFile)}\n\n`)
+  log(`运行日志：${inRepo(logFile)}\n\n`)
 
-  const args = [spec, String(options.maxRounds), ...prepared.also.flatMap(path => ['--also', path]),
-    ...(options.maxGrowth !== DEFAULT_MAX_GROWTH ? ['--max-growth', String(options.maxGrowth)] : [])].join(' ')
-  const prompt = expandCommand(readFileSync(commandFile, 'utf8'), args).prompt + unattendedNote()
-  const before = worktreeSnapshot(repo)
-  const agentArgs = ['run', '--standalone', '--agent', editor, '--model', models[editor], '--title', `refine ${basename(spec)}`]
-  const agent = await run(process.platform === 'win32' ? windowsShellCommand(opencode, agentArgs) : opencode, process.platform === 'win32' ? [] : agentArgs, {
-    logFile, cwd: repo, shell: process.platform === 'win32', input: prompt, watch: 'agent',
-    stall: { windowMs: options.stallMinutes * 60_000, minCpuSeconds: options.stallCpuSeconds },
-    timeoutMs: options.agentTimeoutHours * 3_600_000,
+  const runDir = startRun({
+    spec, documents, title, models, maxRounds: options.maxRounds, maxGrowth: options.maxGrowth,
+    planSize: prepared.planSize, cwd: repo, now: started,
   })
-
-  // What only this runner can see; the rest is the final check of --finish,
-  // which runs again here on the records whatever the agent did.
-  const runDirs = runDirsSince(spec, started, repo, previousRunNames)
+  const runDirRel = repoPath(runDir, repo)
+  const before = worktreeSnapshot(repo)
+  const timeoutMs = options.agentTimeoutHours * 3_600_000
+  const reviewerAgentFile = join(repo, '.opencode', 'agents', `${REVIEWER}.md`)
+  const editorAgentFile = join(repo, '.opencode', 'agents', `${editor}.md`)
   const problems = []
-  if (agent.timedOut) problems.push(`opencode 超过 ${options.agentTimeoutHours} 小时没有结束，已终止`)
-  else if (agent.code !== 0) problems.push(`opencode 以退出码 ${agent.code} 结束`)
-  const stray = strayChanges(before, worktreeSnapshot(repo), documents, spec)
-  if (stray.length > 0) problems.push(`改动了范围以外的文件：${stray.join('、')}`)
-  if (runDirs.length === 0) problems.push('没有执行 --start，找不到这次的记录目录')
-  if (runDirs.length > 1) problems.push(`执行了 ${runDirs.length} 次 --start，只看最新的记录目录`)
-  const meta = runDirs[0] ? readMeta(runDirs[0]) : null
-  if (meta && (meta.maxRounds !== options.maxRounds || (meta.maxGrowth ?? DEFAULT_MAX_GROWTH) !== options.maxGrowth
-    || meta.documents.join('\n') !== documents.join('\n'))) {
-    problems.push('--start 用的轮次上限、增长上限或文档范围和这次运行的不一致')
+  let anyRevision = false
+  const completedRounds = []
+
+  for (let round = 1; round <= options.maxRounds; round += 1) {
+    const checked = checkRound(runDir, repo)
+    if (checked.stopped) {
+      log(`\n■ ${checkStopText(checked.stopped, runDirRel)}\n`)
+      break
+    }
+    log(`\n→ 第 ${round}/${options.maxRounds} 轮 Plan 评审（${formatRole(roles.planReviewer)}）……\n`)
+    const reviewPrompt = externalPlanReviewPrompt({
+      round, maxRounds: options.maxRounds, spec, documents,
+      checkText: checked.check.text, sizeText: checked.size, runDirRel,
+    })
+    let reviewText = ''
+    let reviewFailed = null
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const beforeReview = worktreeSnapshot(repo)
+      const turnLog = join(runDir, `round-${round}-reviewer${attempt > 1 ? `-retry${attempt}` : ''}.log`)
+      appendFileSync(logFile, `round ${round} reviewer (${roles.planReviewer.provider}): ${turnLog}\n`)
+      const turn = await runTurn({
+        role: roles.planReviewer, agentName: REVIEWER, agentFile: reviewerAgentFile,
+        roleLabel: REVIEWER, readOnly: true,
+        prompt: reviewPrompt, cwd: repo, logFile: turnLog, timeoutMs,
+        title: `plan-review ${basename(spec)} R${round}`, onChild: trackRoot,
+      })
+      const mutated = changedPaths(beforeReview, worktreeSnapshot(repo)).filter(path => !path.startsWith(`${LOGS}/`))
+      if (mutated.length > 0) {
+        reviewFailed = `只读评审员（第 ${round} 轮）改动了文件：${mutated.join('、')}`
+        break
+      }
+      if (turn.timedOut) { reviewFailed = `第 ${round} 轮评审超时（超过 ${options.agentTimeoutHours} 小时）`; break }
+      if (turn.error) {
+        if (attempt === 1) { log(`⚠ 第 ${round} 轮评审失败（${turn.error}），重试一次……\n`); continue }
+        reviewFailed = `第 ${round} 轮评审失败：${turn.error}`
+        break
+      }
+      reviewText = String(turn.output ?? '').trim()
+      if (parseVerdict(reviewText)) { reviewFailed = null; break }
+      if (attempt === 1) { log(`⚠ 第 ${round} 轮评审未以 APPROVED / CHANGES_REQUESTED 开头，重试一次……\n`); continue }
+      reviewFailed = `第 ${round} 轮评审没有给出有效结论（首行不是 APPROVED 或 CHANGES_REQUESTED）`
+    }
+    if (reviewText) writeFileSync(join(runDir, `round-${round}-review.md`), `${reviewText}\n`)
+    if (reviewFailed) { problems.push(reviewFailed); break }
+    completedRounds.push(round)
+    const verdict = parseVerdict(reviewText)
+    log(`✓ 第 ${round} 轮评审结论：${verdict}\n`)
+    if (verdict === 'APPROVED' || round === options.maxRounds) break
+
+    log(`\n→ 第 ${round}/${options.maxRounds} 轮修改 plan（${formatRole(roles.planEditor)}）……\n`)
+    const revisePrompt = externalPlanRevisePrompt({ round, spec, documents, runDirRel })
+    const editLog = join(runDir, `round-${round}-editor.log`)
+    appendFileSync(logFile, `round ${round} editor (${roles.planEditor.provider}): ${editLog}\n`)
+    const editTurn = await runTurn({
+      role: roles.planEditor, agentName: editor, agentFile: editorAgentFile,
+      roleLabel: editor, readOnly: false,
+      prompt: revisePrompt, cwd: repo, logFile: editLog, timeoutMs,
+      title: `plan-edit ${basename(spec)} R${round}`, onChild: trackRoot,
+    })
+    const stray = strayChanges(before, worktreeSnapshot(repo), documents, spec)
+    if (stray.length > 0) { problems.push(`改动了范围以外的文件：${stray.join('、')}`); break }
+    if (editTurn.timedOut) { problems.push(`第 ${round} 轮修改超时（超过 ${options.agentTimeoutHours} 小时）`); break }
+    if (editTurn.error) { problems.push(`第 ${round} 轮修改失败：${editTurn.error}`); break }
+    const responseText = String(editTurn.output ?? '').trim()
+    if (responseText) writeFileSync(join(runDir, `round-${round}-response.md`), `${responseText}\n`)
+    anyRevision = true
   }
 
+  if (anyRevision && problems.length === 0) {
+    const diff = baselineDiff({ runDir, documents, cwd: repo })
+    writeFileSync(join(runDir, 'changes.diff'), diff)
+    const beforeReport = worktreeSnapshot(repo)
+    log(`\n→ 生成改动报告摘要（${formatRole(roles.planEditor)}）……\n`)
+    const reportTurn = await runTurn({
+      role: roles.planEditor, agentName: editor, agentFile: editorAgentFile,
+      roleLabel: `${editor} (report)`, readOnly: true,
+      prompt: externalPlanReportPrompt({ spec, documents, runDirRel, rounds: completedRounds }),
+      cwd: repo, logFile: join(runDir, 'report-editor.log'), timeoutMs,
+      title: `plan-report ${basename(spec)}`, onChild: trackRoot,
+    })
+    const mutated = changedPaths(beforeReport, worktreeSnapshot(repo)).filter(path => !path.startsWith(`${LOGS}/`))
+    if (mutated.length > 0) problems.push(`生成报告时改动了文档：${mutated.join('、')}`)
+    else if (!reportTurn.error && String(reportTurn.output ?? '').trim()) {
+      writeFileSync(join(runDir, 'report-body.md'), `${String(reportTurn.output).trim()}\n`)
+    }
+  }
+
+  const stray = strayChanges(before, worktreeSnapshot(repo), documents, spec)
+  if (stray.length > 0) problems.push(`改动了范围以外的文件：${stray.join('、')}`)
+
   let finished = null
-  if (runDirs[0] && (readRounds(runDirs[0], repo).length > 0 || readStop(runDirs[0])?.round === 1)) {
-    try { finished = finishRun(runDirs[0], { cwd: repo, extraProblems: problems, acceptDecisions: options.acceptDecisions }) } catch (error) { problems.push(`生成报告失败：${error.message}`) }
-  } else if (runDirs[0]) {
+  if (readRounds(runDir, repo).length > 0 || readStop(runDir)?.round === 1) {
+    try { finished = finishRun(runDir, { cwd: repo, extraProblems: problems, acceptDecisions: options.acceptDecisions }) } catch (error) { problems.push(`生成报告失败：${error.message}`) }
+  } else {
     problems.push('一轮评审记录也没有')
   }
   if (finished) problems.splice(0, problems.length, ...finished.problems)
   const result = problems.length > 0 || !finished ? 'failed' : finished.approved ? 'approved' : 'unresolved'
   return {
     repo, spec, shown, title, result,
-    // finishRun's outcome already says when the final check failed.
     outcome: finished ? finished.outcome : '运行没有正常完成，没有评审记录',
-    problems, reportFile: finished ? `${shown}/${REPORT_FILE}` : null, runDir: runDirs[0] ? inRepo(runDirs[0]) : null,
-    logFile: inRepo(logFile), durationMs: Date.now() - started, rounds: finished?.rounds ?? [], decisions: finished?.decisions ?? [],
-    // --check stopped the loop: the review does not converge, refineSpec hands it to the user.
+    problems, reportFile: finished ? `${shown}/${REPORT_FILE}` : null, runDir: inRepo(runDir),
+    logFile: inRepo(logFile), durationMs: now() - started, rounds: finished?.rounds ?? [], decisions: finished?.decisions ?? [],
     convergence: finished?.stalled ?? null,
-    // For the fallback session, which works in the plan's repository.
-    paths: { logFile, runDir: runDirs[0] ?? null, reportFile: finished ? join(repo, spec, REPORT_FILE) : null },
+    paths: { logFile, runDir, reportFile: finished ? join(repo, spec, REPORT_FILE) : null },
     diffCommand: repo === realpathSync.native(root) ? `git diff -- ${spec}` : `git -C ${relative(realpathSync.native(root), repo).split(sep).join('/')} diff -- ${spec}`,
   }
+}
+
+// One unattended run of one plan: always runs through the unified external loop.
+async function refineOnce(options, prepared) {
+  return refineExternal({ options, prepared })
 }
 
 // The one mail a batch sends: the count per outcome, the total time and one
@@ -1539,9 +1690,17 @@ async function main() {
     targets.push({ label: options.spec, path: options.spec })
   }
 
+  let roles
+  try {
+    roles = roleSettings({
+      flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort },
+      user: readUserConfig(options.notifyConfig),
+    })
+  } catch (error) { fail(error.message) }
+
   // Resolve every target's plan up front: a bad spec fails its own run only.
   const entries = targets.map(target => {
-    try { return { target, prepared: prepare({ ...options, spec: target.path }) } }
+    try { return { target, prepared: prepare({ ...options, spec: target.path }, roles) } }
     catch (error) { return { target, error: error.message } }
   })
   if (options.dryRun) {
@@ -1578,13 +1737,14 @@ async function main() {
     return
   }
 
-  const opencode = process.env.OPENCODE_BIN || 'opencode'
-  const version = spawnSync(process.platform === 'win32' ? windowsShellCommand(opencode, ['--version']) : opencode,
-    process.platform === 'win32' ? [] : ['--version'], { encoding: 'utf8', shell: process.platform === 'win32', windowsHide: true })
-  if (version.status !== 0) fail(`找不到 opencode 命令行（${opencode}）。请先安装 opencode CLI，或用 OPENCODE_BIN 指定路径。`)
-  if (!opencodeVersionSupported(version.stdout)) fail(`opencode 版本过低（${version.stdout.trim()}），需要 ${MIN_OPENCODE_VERSION.join('.')} 或更高。`)
-  try { await readProcessTable() } catch (error) {
-    fail(`看门狗读不到进程表：${error.message}\n  请在能运行 ${process.platform === 'win32' ? 'PowerShell 和 WMI' : 'ps'} 的终端里启动。`)
+  const modelProblems = requireRoleModels([['PLAN_EDITOR', roles.planEditor], ['PLAN_REVIEWER', roles.planReviewer]])
+  if (modelProblems.length > 0) fail(modelProblems.join('\n'))
+  const engineProblems = checkRoleEngines([roles.planEditor, roles.planReviewer])
+  if (engineProblems.length > 0) fail(engineProblems.join('\n'))
+  if (roles.planEditor.provider === 'opencode' || roles.planReviewer.provider === 'opencode') {
+    try { await readProcessTable() } catch (error) {
+      fail(`看门狗读不到进程表：${error.message}\n  请在能运行 ${process.platform === 'win32' ? 'PowerShell 和 WMI' : 'ps'} 的终端里启动。`)
+    }
   }
   let mailConfig = null
   try {
@@ -1679,6 +1839,10 @@ export function refineCommand(options, shown) {
   return ['refine-plan', shown, ...(options.maxRounds !== DEFAULT_MAX_ROUNDS ? ['--max-rounds', String(options.maxRounds)] : []),
     ...(options.maxTotalRounds !== DEFAULT_MAX_TOTAL_ROUNDS ? ['--max-total-rounds', String(options.maxTotalRounds)] : []),
     ...(options.maxGrowth !== DEFAULT_MAX_GROWTH ? ['--max-growth', String(options.maxGrowth)] : []),
+    ...(options.planEditor ? ['--plan-editor', options.planEditor] : []),
+    ...(options.planReviewer ? ['--plan-reviewer', options.planReviewer] : []),
+    ...(options.agyModel ? ['--agy-model', options.agyModel] : []),
+    ...(options.agyEffort ? ['--agy-effort', options.agyEffort] : []),
     ...options.also.flatMap(path => ['--also', path])].join(' ')
 }
 
@@ -1731,7 +1895,7 @@ function specDeps(options, prepared, fallback, run) {
         },
         onSession: created => recordSession(join(repo, LOGS, 'fallback-sessions.jsonl'), {
           command: 'refine-plan', run, spec: shown, sessionId: created.id, title: created.title, directory: created.directory,
-          provider: fallback.id, server: endpoint?.url ?? null, model: fallback.id === 'opencode' ? modelLabel(settings.model) : null,
+          provider: fallback.id, server: endpoint?.url ?? null, model: fallback.id === 'opencode' ? modelLabel(settings.model) : (settings.agyModel ?? null),
         }),
       })
       // Ctrl+C: cancel this session's execution through the service before

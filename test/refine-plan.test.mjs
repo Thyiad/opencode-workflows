@@ -251,7 +251,7 @@ test('the example agents and command: editor drives, reviewer stays read-only', 
   for (const step of ['--start', '--check', '--finish']) assert.ok(editor.includes(`"refine-plan ${step} *"`), step)
 
   const reviewer = read('.opencode/agents/plan-reviewer.md')
-  assert.equal(splitFrontmatter(reviewer).fields.mode, 'subagent')
+  assert.ok(['subagent', 'all'].includes(splitFrontmatter(reviewer).fields.mode))
   assert.doesNotMatch(reviewer, /action: (edit|subagent)[^\n]*effect: allow/u, 'the reviewer stays read-only')
 })
 

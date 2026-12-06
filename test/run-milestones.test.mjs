@@ -823,16 +823,15 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
     writeFileSync(fake, [
       "const fs = require('node:fs')",
       "if (process.argv[2] === '--version') { console.log('2.2.1'); process.exit(0) }",
-      "if (process.argv.slice(2).join(' ') === 'debug agents --standalone') {",
-      "  console.log(JSON.stringify([{ id: 'implementer', model: { providerID: 'fake', id: 'configured', variant: 'high' } }]))",
-      "  process.exit(0)",
-      "}",
-      "if (process.argv[process.argv.indexOf('--model') + 1] !== 'fake/configured#high') process.exit(2)",
+      "const agent = process.argv[process.argv.indexOf('--agent') + 1]",
+      "const model = process.argv[process.argv.indexOf('--model') + 1]",
+      "if (agent === 'implementer' && model !== 'fake/configured#high') process.exit(2)",
+      "if (agent === 'reviewer' && model !== 'fake/reviewer#high') process.exit(3)",
       "let prompt = ''",
       "process.stdin.on('data', chunk => { prompt += chunk }).on('end', () => {",
-      '  fs.appendFileSync(process.env.FAKE_OPENCODE_CALLS, `${prompt}\\n---\\n`)',
-      "  fs.writeFileSync('feature.txt', 'done\\n')",
-      "  fs.writeFileSync('specs/01-demo/STATUS', 'APPROVED\\n')",
+      '  fs.appendFileSync(process.env.FAKE_OPENCODE_CALLS, `${agent}:\\n${prompt}\\n---\\n`)',
+      "  if (agent === 'implementer') { fs.writeFileSync('feature.txt', 'done\\n'); console.log('implemented') }",
+      "  else if (agent === 'reviewer') { console.log('APPROVED\\n\\nLooks good.') }",
       '})',
       '',
     ].join('\n'))
@@ -854,13 +853,14 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
     mkdirSync(join(work, '.opencode/agents'), { recursive: true })
     writeFileSync(join(work, '.opencode/commands/implement-plan.md'), '---\nagent: implementer\n---\n\nImplement $ARGUMENTS/plan.md\n')
     writeFileSync(join(work, '.opencode/agents/implementer.md'), '---\nmode: primary\n---\n\nImplement.\n')
+    writeFileSync(join(work, '.opencode/agents/reviewer.md'), '---\nmode: all\n---\n\nReview.\n')
     writeFileSync(join(work, '.gitignore'), '.milestone-logs/\npass\n')
     git('add', '.')
     git('commit', '-q', '-m', 'init')
 
     const runner = join(repositoryRoot, 'src', 'run-milestones.mjs')
     const runOnce = () => new Promise((resolvePromise, reject) => {
-      const child = spawn(process.execPath, [runner, '--only', '01'], {
+      const child = spawn(process.execPath, [runner, '--only', '01', '--implementer', 'opencode:fake/configured#high', '--code-reviewer', 'opencode:fake/reviewer#high'], {
         cwd: work, env: { ...process.env, OPENCODE_BIN: opencodeBin, FAKE_OPENCODE_CALLS: calls }, stdio: ['ignore', 'pipe', 'pipe'],
       })
       let output = ''
@@ -874,16 +874,17 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
     const failed = await runOnce()
     assert.equal(failed.code, 1, failed.output)
     assert.match(failed.output, /验收命令失败：node -e/u)
-    assert.equal(agentCalls().length, 1)
+    assert.equal(agentCalls().length, 2, 'implementer + independent reviewer')
     assert.match(agentCalls()[0], /Final acceptance owner: run-milestones\./u)
+    assert.match(agentCalls()[1], /^reviewer:/u)
     assert.equal(git('rev-list', '--count', 'HEAD').trim(), '1', 'nothing committed')
-    assert.equal(readFileSync(join(work, 'specs/01-demo/STATUS'), 'utf8'), 'APPROVED\n', 'STATUS kept for the next run')
+    assert.equal(readFileSync(join(work, 'specs/01-demo/STATUS'), 'utf8'), 'APPROVED\n', 'STATUS written by runner and kept for the next run')
 
     writeFileSync(join(work, 'pass'), '')
     const committed = await runOnce()
     assert.equal(committed.code, 0, committed.output)
     assert.match(committed.output, /审查已通过，直接重新验收/u)
-    assert.equal(agentCalls().length, 1, 'the agent is not run again')
+    assert.equal(agentCalls().length, 2, 'the agents are not run again')
     assert.match(git('log', '-1', '--format=%s'), /^feat\(M01\): 示例/u)
     assert.equal(git('show', 'HEAD:specs/01-demo/STATUS'), 'APPROVED\n')
     assert.equal(git('show', 'HEAD:feature.txt'), 'done\n')

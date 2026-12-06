@@ -63,14 +63,15 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
   --skip-refine                 不评审，直接实现（plan 已经评审过）
   --dry-run                     只列出每个里程碑要做什么
   -h, --help                    显示本说明
-只给 refine-plan：--max-rounds、--max-total-rounds、--max-growth、--also、--accept-decisions、--autopilot、--fresh（只对这一次生效，接着跑的命令里不带）
+只给 refine-plan：--max-rounds、--max-total-rounds、--max-growth、--also、--accept-decisions、--autopilot、--fresh（只对这一次生效，接着跑的命令里不带）、
+                  --plan-editor、--plan-reviewer
 --autopilot（默认关闭）：评审不收敛或有「需人工决定」的问题时，让兜底会话把卡住的点定成取舍，写进 plan，并记入 refine-report.md 和邮件的「自动定的取舍」；
   .opencode/workflows.json 的 autopilot.stopFor 里的主题、autopilot.externalMilestones 里的里程碑仍然交给你。继续命令里会带着它。
   写代码阶段同样生效（也传给 run-milestones-auto）：实现失败时兜底会话把取舍写进里程碑目录的 NOTES.md 并记入邮件；
   改服务器、碰密钥和线上数据、需求相悖、改或推翻已定的决定、真正的安全风险仍然交给你；沿用已定决定、维持现有行为由会话自己定。
 两边都给：--fix-rounds、--fallback-timeout-minutes（旧名 --claude-timeout-minutes）、--fallback-provider（旧名 --fixer）、
-          --fallback-model、--opencode-server、--config（旧名 --notify-config）、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
-其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--resume、--review……）原样给 run-milestones-auto。
+          --fallback-model、--opencode-server、--config（旧名 --notify-config）、--agy-model、--agy-effort、--no-handover、--agent-timeout-hours、--stall-minutes、--stall-cpu-seconds
+其余参数（--allow-main、--allow-dirty、--command-timeout-minutes、--implementer、--code-reviewer、--review-rounds、--resume、--review……）原样给 run-milestones-auto。
 兜底会话的服务和模型怎么选见 refine-plan --help。
 
 退出码：0 全部完成；还有 plan 需要你处理时是 refine-plan 的退出码（1 失败、3 未解决、4 待你决定）；
@@ -78,18 +79,18 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 `
 
 // Option → whether it takes a value.
-const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--autopilot', false], ['--fresh', false]])
+const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--autopilot', false], ['--fresh', false], ['--plan-editor', true], ['--plan-reviewer', true]])
 // Given once: the printed command to continue must not start the convergence count anew again.
 const ONCE = new Set(['--fresh'])
 const SHARED = new Map([
   ['--fix-rounds', true], ['--fallback-timeout-minutes', true], ['--fallback-provider', true], ['--fallback-model', true], ['--opencode-server', true],
-  ['--config', true], ['--no-handover', false],
+  ['--config', true], ['--agy-model', true], ['--agy-effort', true], ['--no-handover', false],
   ['--agent-timeout-hours', true], ['--stall-minutes', true], ['--stall-cpu-seconds', true],
 ])
 // Old names, passed on under the new one so the two commands do not both warn.
 const RENAMED = new Map([['--claude-timeout-minutes', '--fallback-timeout-minutes'], ['--notify-config', '--config'], ['--fixer', '--fallback-provider']])
 // The options of run-milestones-auto and the runner that take a value; the others are flags.
-const AUTO_VALUE = new Set(['--command-timeout-minutes'])
+const AUTO_VALUE = new Set(['--command-timeout-minutes', '--implementer', '--code-reviewer', '--review-rounds'])
 
 export function parseArgs(argv, cwd = process.cwd()) {
   const options = { spec: null, only: null, from: null, to: null, skipRefine: false, dryRun: false, help: false,

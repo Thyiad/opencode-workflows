@@ -100,8 +100,8 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   --fallback-timeout-minutes <n>      一轮兜底的时间上限（默认 ${DEFAULT_TIMEOUT_MINUTES}）；旧名 --claude-timeout-minutes 仍可用
   --fallback-model <provider/model>   兜底会话的模型（优先级见下）
   --opencode-server <url>             兜底会话所在的 OpenCode 服务（默认：桌面端登记的后台服务）
-  --config <文件>                     用户配置（邮件和兜底，默认 ~/.opencode-workflows/config.env）；旧名 --notify-config 仍可用
-  --fallback-provider <名字>          这次用谁兜底：opencode（默认）、claude 或 kimi；平时写在 config.env 的 FALLBACK_PROVIDER；旧名 --fixer 仍可用
+  --config <文件>                     用户配置（邮件、兜底和角色引擎，默认 ~/.opencode-workflows/config.env）；旧名 --notify-config 仍可用
+  --fallback-provider <名字>          这次用谁兜底：opencode（默认）、claude、kimi 或 agy；平时写在 config.env 的 FALLBACK_PROVIDER；旧名 --fixer 仍可用
   --no-handover                       放弃后不让会话整理交接摘要，会话保持无人值守时的权限
   --autopilot                         默认关闭。失败时让兜底会话把实现和审查里的取舍点自己定下：写进里程碑目录的 NOTES.md，
                                       并记入邮件的「自动定的取舍」；改服务器、碰密钥和线上数据、需求相悖、改或推翻已定的决定、
@@ -116,7 +116,7 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
 
 兜底会话：
   用谁    --fallback-provider > 环境变量 OPENCODE_WORKFLOWS_FALLBACK_PROVIDER > config.env 的 FALLBACK_PROVIDER >
-          默认 opencode；也可以是 claude（claude -p）或 kimi（kimi -p）。以下两项只对 opencode 生效。
+          默认 opencode；也可以是 claude（claude -p）、kimi（kimi -p）或 agy（agy -p）。以下两项只对 opencode 生效。
   服务    --opencode-server（密码用 OPENCODE_PASSWORD）> 环境变量 OPENCODE_WORKFLOWS_SERVER > config.env 的 OPENCODE_SERVER >
           OpenCode 桌面端登记的后台服务（~/.local/state/opencode/service.json）。不会自己启动服务。
   模型    --fallback-model > 环境变量 OPENCODE_WORKFLOWS_FALLBACK_MODEL > config.env 的 FALLBACK_MODEL >
@@ -127,7 +127,7 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
   SMTP_USER=<QQ 号>@qq.com
   SMTP_PASS=<QQ 邮箱的授权码，不是 QQ 密码>
   MAIL_TO=<收件地址>             可选，默认同 SMTP_USER；多个用逗号分隔
-  FALLBACK_PROVIDER=opencode     可选：opencode、claude 或 kimi
+  FALLBACK_PROVIDER=opencode     可选：opencode、claude、kimi 或 agy
   授权码：QQ 邮箱网页版 → 设置 → 账户 → POP3/IMAP/SMTP 服务 → 开启 → 生成授权码
   试发一封：opencode-workflows-mail --test
 没有这个文件或没写 SMTP_USER、SMTP_PASS 时照常运行，只是不发邮件。
@@ -150,7 +150,10 @@ export function parseArgs(argv) {
       options.deprecated.push('--claude-timeout-minutes 已改名为 --fallback-timeout-minutes（旧名仍然有效）')
     } else if (arg === '--fallback-model') options.fallbackModel = value(++index)
     else if (arg === '--opencode-server') options.opencodeServer = value(++index)
-    else if (arg === '--config' || arg === '--notify-config') options.notifyConfig = resolve(value(++index))
+    else if (arg === '--config' || arg === '--notify-config') {
+      options.notifyConfig = resolve(value(++index))
+      options.runnerArgs.push('--config', options.notifyConfig)
+    }
     else if (arg === '--fallback-provider') options.fallbackProvider = value(++index)
     else if (arg === '--fixer') {
       options.fallbackProvider = value(++index)

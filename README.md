@@ -51,10 +51,10 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
 
 它会做下面的手动步骤里能自动完成的部分：
 
-- 复制 `examples/.opencode/`：已存在的文件默认保留，`--force` 才覆盖（`workflows.json` 是仓库自己的设置，`--force` 也不覆盖）；`opencode.jsonc` 已存在时只补上缺的 `agents` 项，不整体替换；
+- 复制 `examples/.opencode/`：已存在的文件默认保留，`--force` 才覆盖（`workflows.json` 是仓库自己的设置，`--force` 也不覆盖）；
 - 在 `.gitignore` 里补上 `.milestone-logs/` 和 `.plan-refine-logs/`；
 - 在 `AGENTS.md` 里写入「里程碑自动推进」区块（内容来自 `examples/AGENTS.workflows.md`），用 `<!-- opencode-workflows:begin -->` 和 `<!-- opencode-workflows:end -->` 包起来：重复执行只替换标记之间的内容，区块外你自己写的内容不动；
-- 检查本机有没有 `~/.config/opencode/review-model`，没有就提醒。
+- 检查本机有没有 `~/.opencode-workflows/config.env`，没有就提醒。
 
 之后改了包里的区块正文，在各仓库执行 `opencode-workflows-init --apply --update-agents` 就能同步，只改 `AGENTS.md`，不动别的文件。执行完请检查 `git diff` 后自己提交，再按仓库情况填写 `.opencode/workflows.json` 的 `requiredEnv`、`protectedDocs` 和 `machineNotes`。
 
@@ -70,9 +70,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
    | `commands/refine-plan.md`，`agents/plan-editor.md`、`plan-reviewer.md` | `/refine-plan` 和 `refine-plan`：评审、修改 plan |
    | `workflows.json` | 仓库设置，见下一条 |
 
-   在本机创建 `~/.config/opencode/review-model`，只写一行模型名，例如 `openai/gpt-6.2-sol#xhigh`。模板的 `.opencode/opencode.jsonc` 让 `reviewer` 和 `plan-reviewer` 都引用这个文件。以后改这一行，新开的评审会话就使用新模型。可在项目目录用 `opencode debug agents --standalone` 核对生效值。
-
-   实现和修改计划的模型仍在 `implementer.md` 和 `plan-editor.md` 里设置。按项目调整各 agent 的权限和必读文档。
+   所有角色的引擎与模型统一配置在本机的 `~/.opencode-workflows/config.env` 里（见下文「多引擎按角色路由」），仓库内的 agent 文件只负责定义角色职责、权限和必读文档，不再写死模型，也不再需要 `~/.config/opencode/review-model` 等分散文件。
 2. **仓库设置** `.opencode/workflows.json`（可选，opencode 会忽略它），示例见 [`examples/.opencode/workflows.json`](examples/.opencode/workflows.json)：
 
    | 字段 | 含义 | 默认 |
@@ -229,18 +227,48 @@ auto-milestones --from 76 --to 80 --max 2 --fix-rounds 2
 | `opencode`（默认） | 你已经在用的 OpenCode 服务上的一个独立会话，见下面各节 | OpenCode 服务 2.1.4 或更高（通常是桌面端运行的那个） | 邮件写明会话标题和 ID，在已配对的手机或电脑上打开同一个会话 |
 | `claude` | 无头的 Claude Code：`claude -p`，结论走 JSON schema | Claude Code 2.1.259 或更高并已登录；手机接管（Remote Control）要用 claude.ai 订阅账号登录，API key 不行 | 发完邮件后，在终端里（要是 TTY）用 Remote Control 打开这个会话：电脑上直接接手，或在手机 Claude App → Code 里接手 |
 | `kimi` | 无头的 Kimi Code：`kimi -p`，结论写进文件 | Kimi Code CLI 2.6.0 或更高并已登录（`npm install -g @moonshot-ai/kimi-code`，再 `kimi login`，和桌面版共用登录）；手机接管（Remote Control）需要 Kimi 付费会员 | 发邮件前启动 Kimi Remote Control，邮件里附手机链接；发完邮件让会话写好待决事项；电脑上 `kimi -r <会话 ID>` 或 Kimi Code 桌面版 |
+| `agy` | 无头的 Antigravity CLI：`agy -p`，结论走 JSON schema | Antigravity CLI（`agy`）已安装并已登录（`agy usage` 正常返回），可直接复用 Google AI Pro 订阅额度 | 发完邮件后，在终端里（要是 TTY）以 `agy -r <会话 ID> --remote-control` 打开接管；也可手动 `agy -r <会话 ID>` |
 
 按这个顺序取第一个设置了的：`--fallback-provider <名字>`（`refine-and-run`、`auto-milestones` 会传给子命令；旧名 `--fixer` 仍可用）→ 环境变量 `OPENCODE_WORKFLOWS_FALLBACK_PROVIDER`（kimi 分支的旧名 `OPENCODE_WORKFLOWS_FIXER` 仍然认）→ `config.env` 的 `FALLBACK_PROVIDER` → 默认 `opencode`。平时写在 `config.env` 里，所有仓库、所有命令一起生效：
 
 ```ini
 # ~/.opencode-workflows/config.env（Windows：%USERPROFILE%\.opencode-workflows\config.env），和邮件配置是同一个文件
-# 用谁兜底：opencode | claude | kimi
+# 用谁兜底：opencode | claude | kimi | agy
 FALLBACK_PROVIDER=opencode
-# 以下三项只对 opencode 生效，可选
+# 以下三项用于 opencode（FALLBACK_MODEL 在 FALLBACK_PROVIDER=agy 时也可填 agy 模型名）
 FALLBACK_MODEL=gogogo/claude-opus-5-5
 FALLBACK_AGENT=build
 OPENCODE_SERVER=http://127.0.0.1:4096
 ```
+
+## 多引擎按角色路由（OpenCode + Antigravity CLI）
+
+所有 5 个角色（`PLAN_EDITOR`、`PLAN_REVIEWER`、`IMPLEMENTER`、`CODE_REVIEWER`、`FALLBACK_PROVIDER`）以及可选的安全评审（`SECURITY_GATE_PROVIDER`），统一通过 `~/.opencode-workflows/config.env` 一处配置 `<引擎>:<模型>`，仓库内不再写死模型：
+
+```ini
+# agy 角色的默认模型（用 `agy models` 查看可用 ID）；单个角色也可写成 agy:<模型> 覆盖
+AGY_MODEL=gemini-4-neon-high
+# 可选：覆盖 agy 的 --effort（low | medium | high | xhigh | max）
+# AGY_EFFORT=high
+
+# 场景 1：DeepSeek 便宜写代码，Claude Sonnet/Opus 改计划和兜底，Gemini 4 Neon 独立评审
+PLAN_EDITOR=agy:claude-sonnet-5-5-medium
+PLAN_REVIEWER=agy:gemini-4-neon-high
+IMPLEMENTER=opencode:deepseek/deepseek-flash#high
+CODE_REVIEWER=agy:gemini-4-neon-high
+FALLBACK_PROVIDER=agy:claude-opus-5-5-high
+# 可选：run-gated-stages 安全评审（默认 claude，也可设为 agy:<模型>）
+SECURITY_GATE_PROVIDER=agy:gemini-4-neon-xhigh
+
+# 场景 2：随时跨厂商混搭（改对应行即可，仓库内文件一行不动）
+# PLAN_REVIEWER=opencode:openai/gpt-6.2-sol#xhigh
+# CODE_REVIEWER=opencode:glm/glm-5.4
+```
+
+也可以通过环境变量（`OPENCODE_WORKFLOWS_PLAN_EDITOR`、`OPENCODE_WORKFLOWS_PLAN_REVIEWER`、`OPENCODE_WORKFLOWS_IMPLEMENTER`、`OPENCODE_WORKFLOWS_CODE_REVIEWER`、`OPENCODE_WORKFLOWS_SECURITY_GATE_PROVIDER`、`OPENCODE_WORKFLOWS_AGY_MODEL`、`OPENCODE_WORKFLOWS_AGY_EFFORT`）或命令行参数（`--plan-editor`、`--plan-reviewer`、`--implementer`、`--code-reviewer`、`--agy-model`、`--agy-effort`、`--review-rounds`、`--security-gate-provider`）临时覆盖，优先级始终是：命令行参数 > 环境变量 > `config.env` > 默认值。
+
+- **统一外置循环**：`refine-plan` 与 `run-milestones` 统一由驱动脚本控制外层「编写 ↔ 只读独立审查」循环——`refine-plan` 由脚本确定性执行 `--start`/`--check`/`--finish` 并保存评审原文，`run-milestones` 由脚本在独立审查 `APPROVED` 后写入 `STATUS` 再跑完整验收命令并提交。
+- **只读审查防篡改**：外置循环会在只读评审员（`plan-reviewer` / `code-reviewer`）运行前后核对工作区快照，防止评审员意外改动仓库文件。
 
 注释要单独写一行：值后面的 `#` 不算注释，会被当成值的一部分。
 

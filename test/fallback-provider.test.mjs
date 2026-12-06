@@ -8,13 +8,13 @@ const decision = { next: 'rerun', rootCause: '根因', summary: '经过', action
 const settings = provider => ({ provider, providerSource: '默认值', model: { providerID: 'p', id: 'm' }, modelSource: '默认值', agent: null, server: null })
 
 test('the prompt parts: OpenCode keeps its wording and its answer file, the CLIs say they are headless and unguarded', () => {
-  assert.deepEqual(Object.keys(PROMPTS), ['opencode', 'claude', 'kimi'])
+  assert.deepEqual(Object.keys(PROMPTS), ['opencode', 'claude', 'kimi', 'agy'])
   assert.equal(PROMPTS.opencode.where, 'This is a fallback session on the user\'s OpenCode service, with nobody watching.')
   assert.equal(PROMPTS.opencode.takeoverWhere, 'from the paired phone or the desktop')
   assert.equal(PROMPTS.opencode.sessionNote, SESSION_NOTE)
   assert.equal(PROMPTS.opencode.enforced, true)
   assert.match(PROMPTS.opencode.answer({ slot: { file: '/r/a.json', nonce: 'n1' }, nexts: NEXTS }), /write exactly one JSON object to `\/r\/a\.json`[\s\S]*`nonce` is exactly `n1`/u)
-  for (const id of ['claude', 'kimi']) {
+  for (const id of ['claude', 'kimi', 'agy']) {
     assert.equal(PROMPTS[id].sessionNote, HEADLESS_NOTE)
     assert.equal(PROMPTS[id].enforced, false)
     assert.match(PROMPTS[id].where, /headless/u)
@@ -25,7 +25,7 @@ test('the prompt parts: OpenCode keeps its wording and its answer file, the CLIs
   assert.doesNotMatch(schemaAnswer({ nexts: NEXTS }), /tradeoffs/u)
   assert.match(schemaAnswer({ nexts: NEXTS, tradeoffs: true }), /`tradeoffs`/u)
   assert.equal(PROMPTS.kimi.answer({ nexts: NEXTS }), '', 'runKimi appends its own answer section')
-  assert.deepEqual(LABELS, { opencode: 'OpenCode 兜底会话', claude: 'Claude 兜底会话', kimi: 'Kimi 兜底会话' })
+  assert.deepEqual(LABELS, { opencode: 'OpenCode 兜底会话', claude: 'Claude 兜底会话', kimi: 'Kimi 兜底会话', agy: 'Antigravity 兜底会话' })
 })
 
 test('a CLI round: a new session first, resumed afterwards, the shape of runRound()', async () => {

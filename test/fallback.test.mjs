@@ -66,7 +66,7 @@ test('the model: --fallback-model, then the environment, then config.env, then t
 })
 
 test('who falls back: --fallback-provider, then the environment, then config.env, else opencode', () => {
-  assert.deepEqual(FALLBACK_PROVIDERS, ['opencode', 'claude', 'kimi'])
+  assert.deepEqual(FALLBACK_PROVIDERS, ['opencode', 'claude', 'kimi', 'agy'])
   const defaults = fallbackSettings({ env: {}, user: {} })
   assert.deepEqual([defaults.provider, defaults.providerSource], ['opencode', '默认值'])
   assert.deepEqual([fallbackSettings({ env: {}, user: { FALLBACK_PROVIDER: ' Kimi ' } }).provider], ['kimi'])
@@ -74,7 +74,7 @@ test('who falls back: --fallback-provider, then the environment, then config.env
   assert.equal(fallbackSettings({ env: { OPENCODE_WORKFLOWS_FALLBACK_PROVIDER: 'kimi', OPENCODE_WORKFLOWS_FIXER: 'claude' } }).provider, 'kimi')
   const flagged = fallbackSettings({ flags: { provider: 'claude' }, env: { OPENCODE_WORKFLOWS_FALLBACK_PROVIDER: 'kimi' } })
   assert.deepEqual([flagged.provider, flagged.providerSource], ['claude', '--fallback-provider'])
-  assert.throws(() => fallbackSettings({ env: {}, user: { FALLBACK_PROVIDER: 'codex' } }), /config\.env 的 FALLBACK_PROVIDER：兜底只能是 opencode、claude、kimi（收到：codex）/u)
+  assert.throws(() => fallbackSettings({ env: {}, user: { FALLBACK_PROVIDER: 'codex' } }), /config\.env 的 FALLBACK_PROVIDER：兜底只能是 opencode、claude、kimi、agy（收到：codex）/u)
   assert.equal(providerId('OpenCode'), 'opencode')
 })
 

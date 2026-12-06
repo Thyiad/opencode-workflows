@@ -11,12 +11,10 @@ import { expandCommand, splitFrontmatter } from '../src/run-milestones.mjs'
 const examples = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'examples')
 const read = path => readFileSync(join(examples, '.opencode', path), 'utf8')
 
-test('every example agent denies everything it does not allow', () => {
+test('every example agent denies everything it does not allow and leaves model selection to config.env', () => {
   for (const file of readdirSync(join(examples, '.opencode', 'agents'))) {
     const text = read(`agents/${file}`)
-    if (splitFrontmatter(text).fields.mode === 'primary') {
-      assert.match(splitFrontmatter(text).fields.model ?? '', /^[\w-]+\/[\w.-]+(#\w+)?$/u, file)
-    }
+    assert.equal(splitFrontmatter(text).fields.model, undefined, `${file}: models live in config.env`)
     assert.match(text, /^permissions:\n {2}- \{ action: "\*", resource: "\*", effect: deny \}/mu, `${file}: the catch-all deny comes first`)
   }
 })
@@ -29,12 +27,11 @@ test('implement-plan: the command expands for the runner and names the implement
   assert.match(read('agents/implementer.md'), /action: subagent, resource: reviewer, effect: allow/u)
 })
 
-test('both reviewers use the configured review model and stay read-only', () => {
-  const { agents } = JSON.parse(read('opencode.jsonc'))
+test('both reviewers stay read-only and support standalone invocation', () => {
   for (const name of ['reviewer', 'plan-reviewer']) {
     const reviewer = read(`agents/${name}.md`)
     assert.equal(splitFrontmatter(reviewer).fields.model, undefined, name)
-    assert.equal(agents[name].model, '{file:~/.config/opencode/review-model}', name)
+    assert.equal(splitFrontmatter(reviewer).fields.mode, 'all', name)
     assert.doesNotMatch(reviewer, /action: (edit|subagent)[^\n]*effect: allow/u, name)
   }
 })
@@ -68,6 +65,6 @@ test('the setup template: adapts the repository files without touching the block
   assert.match(command, /OUTSIDE the `opencode-workflows` markers/u)
   assert.match(command, /Never write a secret value/u)
   assert.match(command, /Do not commit/u)
-  assert.match(command, /Do not change any `model` setting/u)
+  assert.match(command, /Do not add any `model` setting/u)
   assert.match(command, /catch-all `deny` first/u)
 })

@@ -1,8 +1,8 @@
 ---
 description: Independently review the implementation against plan.md and report blocking issues
-mode: subagent
+mode: all
 
-# Review model: .opencode/opencode.jsonc reads ~/.config/opencode/review-model.
+# Model & engine: configured centrally in ~/.opencode-workflows/config.env (CODE_REVIEWER).
 
 # OpenCode v2 permission rules: the LAST matching rule wins, so the catch-all
 # deny comes first and the exceptions follow it. Read-only: no edits, no

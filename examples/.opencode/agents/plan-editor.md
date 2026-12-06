@@ -2,7 +2,7 @@
 description: Refine a milestone plan through independent plan review until approved and write the change report (/refine-plan)
 mode: primary
 
-model: gogogo/claude-opus-5-5#xhigh
+# Model & engine: configured centrally in ~/.opencode-workflows/config.env (PLAN_EDITOR).
 
 # OpenCode v2 permission rules: the LAST matching rule wins, so the catch-all
 # deny comes first and the exceptions follow it. Edits are allowed in specs/,

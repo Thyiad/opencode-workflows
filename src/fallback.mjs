@@ -55,8 +55,8 @@ export const PROVIDER_ENV = 'OPENCODE_WORKFLOWS_FALLBACK_PROVIDER'
 // The kimi branch's old name of the same variable.
 export const LEGACY_PROVIDER_ENV = 'OPENCODE_WORKFLOWS_FIXER'
 // Who takes over a failure: this OpenCode service's session, or a headless
-// Claude Code or Kimi Code round (fallback-provider.mjs).
-export const FALLBACK_PROVIDERS = ['opencode', 'claude', 'kimi']
+// Claude Code, Kimi Code or Antigravity CLI round (fallback-provider.mjs).
+export const FALLBACK_PROVIDERS = ['opencode', 'claude', 'kimi', 'agy']
 export const DEFAULT_FALLBACK_PROVIDER = 'opencode'
 // The variables the opencode CLI reads for the password of an explicit --server.
 export const PASSWORD_ENVS = ['OPENCODE_PASSWORD', 'OPENCODE_SERVER_PASSWORD']
@@ -82,6 +82,16 @@ export function providerId(value, source = '兜底') {
   return id
 }
 
+function parseFallbackProvider(value, source) {
+  const raw = String(value ?? '').trim()
+  const colon = raw.indexOf(':')
+  if (colon < 0) return { provider: providerId(raw, source), inlineModel: null }
+  const provider = providerId(raw.slice(0, colon), source)
+  const inlineModel = raw.slice(colon + 1).trim()
+  if (!inlineModel) throw new Error(`${source} 冒号后面缺少模型名（收到：${value}）`)
+  return { provider, inlineModel }
+}
+
 // Who falls back, and for OpenCode the model, the service and the agent, each
 // with where it came from. `flags` are the command line's { provider, model,
 // server }; `user` is the user configuration (readUserConfig(), config.env).
@@ -96,18 +106,33 @@ export function fallbackSettings({ flags = {}, env = process.env, user = {} } = 
     [user.FALLBACK_PROVIDER, 'config.env 的 FALLBACK_PROVIDER'],
     [DEFAULT_FALLBACK_PROVIDER, '默认值'],
   ])
+  const { provider, inlineModel } = parseFallbackProvider(providerText, `${providerSource}：兜底`)
   const [modelText, modelSource] = pick([
     [flags.model, '--fallback-model'],
+    [inlineModel, providerSource],
     [env[MODEL_ENV], `环境变量 ${MODEL_ENV}`],
     [user.FALLBACK_MODEL, 'config.env 的 FALLBACK_MODEL'],
+    ...(provider === 'agy' ? [
+      [env.OPENCODE_WORKFLOWS_AGY_MODEL, '环境变量 OPENCODE_WORKFLOWS_AGY_MODEL'],
+      [user.AGY_MODEL, 'config.env 的 AGY_MODEL'],
+    ] : []),
     [DEFAULT_FALLBACK_MODEL, '默认值'],
+  ])
+  const [agyEffortRaw] = pick([
+    [flags.agyEffort, '--agy-effort'],
+    [env.OPENCODE_WORKFLOWS_AGY_EFFORT, '环境变量 OPENCODE_WORKFLOWS_AGY_EFFORT'],
+    [user.AGY_EFFORT, 'config.env 的 AGY_EFFORT'],
   ])
   const [url, serverSource] = pick([
     [flags.server, '--opencode-server'], [env[SERVER_ENV], `环境变量 ${SERVER_ENV}`], [user.OPENCODE_SERVER, 'config.env 的 OPENCODE_SERVER'],
   ])
+  const agyModel = provider === 'agy' && modelSource !== '默认值' ? modelText.trim() : null
+  const model = provider === 'opencode' ? parseModel(modelText) : (MODEL_REF.test(String(modelText ?? '').trim()) ? parseModel(modelText) : null)
   return {
-    provider: providerId(providerText, `${providerSource}：兜底`), providerSource,
-    model: parseModel(modelText), modelSource,
+    provider, providerSource,
+    model, modelSource,
+    agyModel,
+    agyEffort: agyEffortRaw ? agyEffortRaw.trim().toLowerCase() : null,
     agent: user.FALLBACK_AGENT?.trim() || null,
     server: url ? { url: url.trim(), source: serverSource } : null,
   }

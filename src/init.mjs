@@ -75,21 +75,6 @@ function walk(dir) {
   return files
 }
 
-// opencode.jsonc of the repository with the template's missing `agents` entries
-// added; `text: null` when either side is not plain JSON (then a human merges).
-export function mergeOpencodeConfig(existingText, templateText) {
-  let existing
-  let template
-  try { existing = JSON.parse(existingText); template = JSON.parse(templateText) } catch { return { text: null } }
-  const agents = { ...(existing.agents ?? {}) }
-  let changed = false
-  for (const [name, value] of Object.entries(template.agents ?? {})) {
-    if (!(name in agents)) { agents[name] = value; changed = true }
-  }
-  if (!changed) return { text: existingText }
-  return { text: `${JSON.stringify({ ...existing, agents }, null, 2)}\n` }
-}
-
 // What init would do: `actions` are { kind: 'write' | 'skip', path, label, text?, note }, `warnings` are for the user.
 export function planInit(repo, options, home = homedir()) {
   const actions = []
@@ -104,20 +89,15 @@ export function planInit(repo, options, home = homedir()) {
       const template = readFileSync(file, 'utf8')
       if (!existsSync(target)) { actions.push({ kind: 'write', path: target, label, text: template, note: '新建' }); continue }
       const current = readFileSync(target, 'utf8')
-      if (rel === 'opencode.jsonc') {
-        const merged = mergeOpencodeConfig(current, template)
-        if (merged.text === null) warnings.push(`${label} 不是纯 JSON，没有合并；请对照 examples/.opencode/opencode.jsonc 手动补上 reviewer、plan-reviewer 的 model`)
-        else if (merged.text !== current) actions.push({ kind: 'write', path: target, label, text: merged.text, note: '补上缺的 agents 项' })
-        else actions.push({ kind: 'skip', path: target, label, note: '已有，不变' })
-      } else if (rel === 'workflows.json') actions.push({ kind: 'skip', path: target, label, note: '仓库自己的设置，始终保留（--force 也不覆盖）' })
+      if (rel === 'workflows.json') actions.push({ kind: 'skip', path: target, label, note: '仓库自己的设置，始终保留（--force 也不覆盖）' })
       else if (options.force && current !== template) actions.push({ kind: 'write', path: target, label, text: template, note: '覆盖（--force）' })
       else actions.push({ kind: 'skip', path: target, label, note: '已存在，保留' })
     }
     const ignorePath = join(repo, '.gitignore')
     const ignored = mergeGitignore(readText(ignorePath))
     if (ignored !== null) actions.push({ kind: 'write', path: ignorePath, label: '.gitignore', text: ignored, note: '补上运行记录目录' })
-    if (!existsSync(join(home, '.config', 'opencode', 'review-model'))) {
-      warnings.push('没有找到 ~/.config/opencode/review-model：新建这个文件，只写一行评审模型，例如 openai/gpt-6.2-sol#xhigh，评审 agent 才有模型可用')
+    if (!existsSync(join(home, '.opencode-workflows', 'config.env'))) {
+      warnings.push('没有找到 ~/.opencode-workflows/config.env：新建这个文件并配置各角色的引擎与模型（PLAN_EDITOR、PLAN_REVIEWER、IMPLEMENTER、CODE_REVIEWER、FALLBACK_PROVIDER）')
     }
   }
   const agentsPath = join(repo, 'AGENTS.md')

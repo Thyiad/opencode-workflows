@@ -45,8 +45,11 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
+import { checkAgy, runAgy } from './agy.mjs'
 import { claudeVersionSupported, resolveClaudeBin } from './claude.mjs'
+import { formatRole, roleSettings } from './role-runner.mjs'
 import { acceptanceCommands, formatDuration, killTree, listMilestones, selectMilestones, targetOf } from './run-milestones.mjs'
+import { readUserConfig } from './user-config.mjs'
 
 // The repository this run works on (the current directory's), and the wrapper
 // next to this file in the package.
@@ -63,8 +66,9 @@ export const USAGE = `用法：run-gated-stages --pipeline <名称> [--stages a,
 本脚本的参数：
   --pipeline <名称|文件>  流水线（必填）
   --stages <a,b>          只跑这些阶段（按流水线里的顺序）；不写时跑标了 default 的阶段
-  --gate-rounds <n>       安全评审最多几轮（默认 3；每轮都是新的 Claude Code 会话：安全评审仍用 Claude Code）
-  --skip-gate             不做安全评审
+  --gate-rounds <n>              安全评审最多几轮（默认 3）
+  --security-gate-provider <值>  安全评审引擎：claude（默认）或 agy（可写 agy:<模型>；也可写在 config.env 的 SECURITY_GATE_PROVIDER）
+  --skip-gate                    不做安全评审
   --skip-check            不做收尾检查
   --config <文件>         用户配置（邮件和兜底，默认 ~/.opencode-workflows/config.env），也传给 run-milestones-auto；旧名 --notify-config 仍可用
   --dry-run               只打印计划
@@ -231,6 +235,15 @@ function runClaude({ prompt, sessionId, name, cwd, timeoutMs, logFile }) {
   })
 }
 
+async function runAgyGate({ prompt, model, effort, cwd, timeoutMs, logFile }) {
+  const result = await runAgy({
+    prompt, model, effort, schema: GATE_SCHEMA, validator: validateGateAnswer,
+    timeoutMs, cwd, logFile, label: 'Antigravity 安全评审',
+  })
+  if (result.error) return { error: result.error, sessionId: result.sessionId }
+  return { answer: result.structuredOutput, sessionId: result.sessionId }
+}
+
 // ---- the gate -----------------------------------------------------------------
 
 const SEVERITY = { high: '高', medium: '中', low: '低' }
@@ -260,7 +273,8 @@ export async function runGate({ gate, repoName, base, verify, maxRounds, deps, p
     const sessionId = deps.uuid()
     deps.log(`\n→ 安全评审第 ${number}/${maxRounds} 轮（${gate.title}，会话 ${sessionId}）……\n`)
     const result = await deps.claude(gatePrompt({ gate, repoName, base, round: number, maxRounds, verify, protectedDocs }), `安全评审 ${gate.title} 第 ${number} 轮`, sessionId)
-    const round = { number, sessionId, answer: result.answer ?? null, error: result.error ?? null, committed: null }
+    const actualSessionId = result.sessionId ?? sessionId
+    const round = { number, sessionId: actualSessionId, answer: result.answer ?? null, error: result.error ?? null, committed: null }
     rounds.push(round)
     if (result.error) return finish('fail', `第 ${number} 轮 Claude 没有给出可用的结论：${result.error}`)
     // Whatever Claude changed must pass the acceptance commands before it is committed.
@@ -317,13 +331,14 @@ export function loadPipeline(nameOrFile) {
 }
 
 export function parseArgs(argv) {
-  const options = { pipeline: null, stages: null, gateRounds: 3, skipGate: false, skipCheck: false, dryRun: false, help: false, notifyConfig: DEFAULT_CONFIG_FILE, passthrough: [] }
+  const options = { pipeline: null, stages: null, gateRounds: 3, securityGateProvider: null, skipGate: false, skipCheck: false, dryRun: false, help: false, notifyConfig: DEFAULT_CONFIG_FILE, passthrough: [] }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => { if (argv[index + 1] === undefined) throw new Error(`${arg} 需要一个值`); return argv[++index] }
     if (arg === '--pipeline') options.pipeline = value()
     else if (arg === '--stages') options.stages = value().split(',').map(item => item.trim()).filter(Boolean)
     else if (arg === '--gate-rounds') options.gateRounds = Number(value())
+    else if (arg === '--security-gate-provider') options.securityGateProvider = value()
     else if (arg === '--skip-gate') options.skipGate = true
     else if (arg === '--skip-check') options.skipCheck = true
     else if (arg === '--config' || arg === '--notify-config') {
@@ -422,11 +437,12 @@ async function main() {
   if (!options.pipeline) throw new Error('需要 --pipeline <名称>（见 --help）')
   const pipeline = loadPipeline(options.pipeline)
   const pipelineName = /[\\/]/u.test(options.pipeline) ? options.pipeline : options.pipeline.replace(/\.json$/u, '')
+  const gateRole = roleSettings({ flags: { securityGate: options.securityGateProvider }, user: readUserConfig(options.notifyConfig) }).securityGate
   const plans = selectStages(pipeline, options.stages).map(stage => stagePlan(stage))
   process.stdout.write(`流水线 ${pipelineName}：${plans.map(plan => `${plan.name}（${plan.milestones}）`).join(' → ')}\n`)
   if (options.dryRun) {
     for (const plan of plans) {
-      process.stdout.write(`  ${plan.name}：${plan.title}；仓库 ${plan.repo}${plan.gate && !options.skipGate ? `；安全评审（${pipeline.gates[plan.gate].title}）` : ''}${plan.check && !options.skipCheck ? `；收尾检查（${pipeline.checks[plan.check].title ?? plan.check}）` : ''}\n`)
+      process.stdout.write(`  ${plan.name}：${plan.title}；仓库 ${plan.repo}${plan.gate && !options.skipGate ? `；安全评审（${pipeline.gates[plan.gate].title}，${gateRole.provider === 'agy' ? formatRole(gateRole) : 'claude'}）` : ''}${plan.check && !options.skipCheck ? `；收尾检查（${pipeline.checks[plan.check].title ?? plan.check}）` : ''}\n`)
     }
     return
   }
@@ -442,8 +458,13 @@ async function main() {
     try { await sendMail(mailConfig, { subject: `[${loadConfig(root).name}] ${subject}`, text }) } catch (error) { process.stderr.write(`⚠ 邮件发送失败：${error.message}\n`) }
   }
   if (!options.skipGate && plans.some(plan => plan.gate)) {
-    const version = spawnSync(resolveClaudeBin(), ['--version'], { encoding: 'utf8', timeout: 30_000 })
-    if (version.status !== 0 || !claudeVersionSupported(version.stdout)) throw new Error('安全评审需要可用的 Claude Code（≥ 2.1.259，已登录）；或加 --skip-gate')
+    if (gateRole.provider === 'agy') {
+      const problem = checkAgy()
+      if (problem) throw new Error(`安全评审（agy）不可用：${problem}；或加 --skip-gate`)
+    } else {
+      const version = spawnSync(resolveClaudeBin(), ['--version'], { encoding: 'utf8', timeout: 30_000 })
+      if (version.status !== 0 || !claudeVersionSupported(version.stdout)) throw new Error('安全评审需要可用的 Claude Code（≥ 2.1.259，已登录）；或加 --skip-gate')
+    }
   }
   mkdirSync(logsDir, { recursive: true })
   const startedAt = Date.now()
@@ -475,7 +496,9 @@ async function main() {
           deps: {
             uuid: () => randomUUID(),
             log: text => process.stdout.write(text),
-            claude: (prompt, name, sessionId) => runClaude({ prompt, name, sessionId, cwd: plan.repo, timeoutMs: 60 * 60_000, logFile }),
+            claude: (prompt, name, sessionId) => gateRole.provider === 'agy'
+              ? runAgyGate({ prompt, model: gateRole.model, effort: gateRole.effort, cwd: plan.repo, timeoutMs: 60 * 60_000, logFile })
+              : runClaude({ prompt, name, sessionId, cwd: plan.repo, timeoutMs: 60 * 60_000, logFile }),
             dirty: () => Boolean((gitOut(['status', '--porcelain'], plan.repo) ?? '').trim()),
             verify: () => {
               for (const command of verify) {
@@ -501,7 +524,9 @@ async function main() {
         process.stdout.write(`\n${result.report}\n评审报告：${reportFile}\n`)
         if (result.outcome !== 'pass') {
           const last = result.rounds.at(-1)
-          const takeover = `接管：cd ${plan.repo} && claude --resume ${last?.sessionId}`
+          const takeover = gateRole.provider === 'agy'
+            ? `接管：cd ${plan.repo} && agy -r ${last?.sessionId}`
+            : `接管：cd ${plan.repo} && claude --resume ${last?.sessionId}`
           await notify(`安全评审 ${plan.name} ❌ ${result.reason}`, `${result.report}\n${takeover}\n修好并提交后重新运行流水线（同一条命令）。\n`)
           process.stdout.write(`\n✗ 安全评审没有通过：${result.reason}\n  ${takeover}\n  修好并提交后重新运行同一条流水线命令。\n`)
           process.exit(1)

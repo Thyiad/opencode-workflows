@@ -4,9 +4,13 @@
 // Each part reads its own keys and ignores the others:
 //
 //   SMTP_USER, SMTP_PASS, MAIL_TO, ...   the mail (notify-mail.mjs)
-//   FALLBACK_PROVIDER                    who takes over a failure: opencode (default), claude or kimi
-//   FALLBACK_MODEL, FALLBACK_AGENT       the OpenCode fallback session's model and agent
+//   FALLBACK_PROVIDER                    who takes over a failure: opencode (default), claude, kimi or agy
+//   FALLBACK_MODEL, FALLBACK_AGENT       the fallback session's model (opencode or agy) and OpenCode agent
 //   OPENCODE_SERVER                      the OpenCode service of the fallback session
+//   PLAN_EDITOR, PLAN_REVIEWER           per-role engine/model for refine-plan (<provider> or <provider>:<model>)
+//   IMPLEMENTER, CODE_REVIEWER           per-role engine/model for run-milestones (<provider> or <provider>:<model>)
+//   SECURITY_GATE_PROVIDER               security gate engine for run-gated-stages: claude (default) or agy
+//   AGY_MODEL, AGY_EFFORT                default model and effort for any `agy` role that omits `:model`
 //
 // The values never enter process.env, so no process a command starts can read
 // the mail password; errors name the line, never its value.
