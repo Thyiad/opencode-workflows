@@ -1376,7 +1376,10 @@ export function externalPlanReviewPrompt({ round, maxRounds, spec, documents, ch
   }
   lines.push(
     `Number your issues R${round}-1, R${round}-2, …, and follow the output format in your instructions exactly: the first line of your response is the verdict (\`APPROVED\` or \`CHANGES_REQUESTED\`).`,
-    ...(round > 1 ? ['Mark a blocking issue that continues an earlier blocking issue with `[延续 R<k>-<m>]` right after its number, as your instructions say.'] : []),
+    ...(round > 1 ? [
+      'Mark a blocking issue that continues an earlier blocking issue with `[延续 R<k>-<m>]` right after its number, as your instructions say.',
+      'Round 2+ convergence rule: focus on verifying earlier blockers and checking whether the edits introduced concrete contradictions or regressions; do not invent new hypothetical nits or extra hardening beyond the plan\'s goals. If no true blocker remains, return `APPROVED`.',
+    ] : []),
     ...(round === maxRounds ? ['This is the last round: whatever you list as blocking goes to the user unresolved.'] : []),
     '',
     'Do not edit any file. Return only the review text directly.',

@@ -11,7 +11,7 @@ import { parseArgs as parseRefineAndRun } from '../src/refine-and-run.mjs'
 import { parseArgs as parseRefine, refineExternal } from '../src/refine-plan.mjs'
 import { parseArgs as parseGatedStages } from '../src/run-gated-stages.mjs'
 import { parseArgs as parseMilestonesAuto } from '../src/run-milestones-auto.mjs'
-import { parseArgs as parseMilestones, parseReviewVerdict, runMilestoneExternal } from '../src/run-milestones.mjs'
+import { externalCodeReviewPrompt, parseArgs as parseMilestones, parseReviewVerdict, runMilestoneExternal } from '../src/run-milestones.mjs'
 import { roleSettings } from '../src/role-runner.mjs'
 import { autopilotEnabled } from '../src/user-config.mjs'
 
@@ -198,6 +198,16 @@ test('refineExternal runs cross-engine Plan Review (opencode) <-> Plan Editor (a
   } finally {
     rmSync(repo, { recursive: true, force: true })
   }
+})
+
+test('externalCodeReviewPrompt enforces pragmatic blocking threshold and Round 2+ convergence', () => {
+  const r1 = externalCodeReviewPrompt({ spec: 'specs/01-demo', round: 1, maxReviewRounds: 3 })
+  assert.match(r1, /Do NOT block on speculative edge cases/u)
+  assert.doesNotMatch(r1, /Round 2\+ convergence rule/u)
+
+  const r2 = externalCodeReviewPrompt({ spec: 'specs/01-demo', round: 2, maxReviewRounds: 3, previousReviews: ['.milestone-logs/01-demo-round-1-review.md'] })
+  assert.match(r2, /Round 2\+ convergence rule/u)
+  assert.match(r2, /01-demo-round-1-review\.md/u)
 })
 
 test('runMilestoneExternal runs Implement (opencode) <-> Code Review (agy), handles --review, and writes STATUS only on APPROVED', async () => {

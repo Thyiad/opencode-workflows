@@ -530,6 +530,14 @@ export function externalCodeReviewPrompt({ spec, round, maxReviewRounds, previou
     'Final acceptance owner: run-milestones.',
     '',
     'Inspect the actual repository yourself (staged and unstaged diffs, plus untracked files). Do not trust summaries.',
+    '',
+    '## Blocking threshold & convergence discipline',
+    '',
+    '- Only raise blocking issues (`CHANGES_REQUESTED`) for concrete defects that violate explicit requirements in `plan.md`, break real functionality/contracts/tests, cause data loss/corruption, or create a realistic security/authorization vulnerability.',
+    '- Do NOT block on speculative edge cases, extreme operator misuse (e.g. pasting a secret where a filename or flag is expected), fabricated malformed CLI output, rare local races with no authorization/data-loss impact, stylistic preferences, or extra hardening that `plan.md` did not ask for.',
+    ...(round > 1 ? [
+      '- **Round 2+ convergence rule**: Focus primarily on verifying that the previous round\'s blocking issues are resolved and that the fixes did not introduce obvious new regressions. Do NOT re-audit from scratch to invent new hypothetical edge cases round after round. If previous blockers are fixed and no clear regression remains, return `APPROVED`.',
+    ] : []),
     ...(previousReviews.length > 0 ? [
       '',
       'Earlier review rounds (oldest first; verify previous blocking issues and watch for repeating defect families):',
