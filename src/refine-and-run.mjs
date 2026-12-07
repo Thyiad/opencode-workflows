@@ -33,6 +33,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, loadConfig, repoRootOf } from './config.mjs'
+import { autopilotEnabled, readUserConfig } from './user-config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { REPORT_FILE, documentsInScope, fileHash, locate, repoPath, reviewedRecord } from './refine-plan.mjs'
 import { MILESTONE_NUMBER, listMilestones, milestoneTitle, parseNumberSpec, protectedBranch, selectMilestones, statusOf, targetOf } from './run-milestones.mjs'
@@ -79,7 +80,7 @@ export const USAGE = `用法：refine-and-run <规格目录> [选项]
 `
 
 // Option → whether it takes a value.
-const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--autopilot', false], ['--fresh', false], ['--plan-editor', true], ['--plan-reviewer', true]])
+const REFINE_ONLY = new Map([['--max-rounds', true], ['--max-total-rounds', true], ['--max-growth', true], ['--also', true], ['--accept-decisions', false], ['--autopilot', false], ['--no-autopilot', false], ['--fresh', false], ['--plan-editor', true], ['--plan-reviewer', true]])
 // Given once: the printed command to continue must not start the convergence count anew again.
 const ONCE = new Set(['--fresh'])
 const SHARED = new Map([
@@ -94,7 +95,7 @@ const AUTO_VALUE = new Set(['--command-timeout-minutes', '--implementer', '--cod
 
 export function parseArgs(argv, cwd = process.cwd()) {
   const options = { spec: null, only: null, from: null, to: null, skipRefine: false, dryRun: false, help: false,
-    acceptDecisions: false, autopilot: false, notifyConfig: DEFAULT_CONFIG_FILE, refineArgs: [], autoArgs: [], passArgs: [], deprecated: [] }
+    acceptDecisions: false, autopilot: false, autopilotFlag: null, notifyConfig: DEFAULT_CONFIG_FILE, refineArgs: [], autoArgs: [], passArgs: [], deprecated: [] }
   for (let index = 0; index < argv.length; index += 1) {
     let arg = argv[index]
     const value = () => {
@@ -116,7 +117,8 @@ export function parseArgs(argv, cwd = process.cwd()) {
       const pair = (REFINE_ONLY.get(arg) ?? SHARED.get(arg)) ? [arg, value()] : [arg]
       if (arg === '--config') { options.notifyConfig = resolve(cwd, pair[1]); pair[1] = options.notifyConfig }
       if (arg === '--accept-decisions') options.acceptDecisions = true
-      if (arg === '--autopilot') { options.autopilot = true; options.autoArgs.push(arg) }
+      if (arg === '--autopilot') { options.autopilot = true; options.autopilotFlag = true; options.autoArgs.push(arg) }
+      if (arg === '--no-autopilot') { options.autopilot = false; options.autopilotFlag = false; options.autoArgs.push(arg) }
       options.refineArgs.push(...pair)
       if (SHARED.has(arg)) options.autoArgs.push(...pair)
       if (!ONCE.has(arg)) options.passArgs.push(...pair)
@@ -432,6 +434,13 @@ async function main() {
   let options
   try { options = parseArgs(process.argv.slice(2)) } catch (error) { process.stderr.write(`\n✗ ${error.message}\n  用法：refine-and-run --help\n`); process.exit(1) }
   if (options.help) { process.stdout.write(USAGE); return }
+  try {
+    options.autopilot = autopilotEnabled({ flag: options.autopilotFlag, user: readUserConfig(options.notifyConfig) })
+  } catch (error) { process.stderr.write(`\n✗ ${error.message}\n`); process.exit(1) }
+  if (options.autopilot && options.autopilotFlag === null) {
+    options.refineArgs.push('--autopilot')
+    options.autoArgs.push('--autopilot')
+  }
   for (const note of options.deprecated) process.stderr.write(`⚠ ${note}\n`)
   let mailConfig = null
   try { mailConfig = loadMailConfig(options.notifyConfig) } catch (error) { process.stderr.write(`⚠ ${error.message}。本次不发邮件。\n`) }

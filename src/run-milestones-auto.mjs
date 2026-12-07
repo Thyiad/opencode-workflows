@@ -66,7 +66,7 @@ import { PROMPTS, prepareProvider } from './fallback-provider.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { continueSelection, formatDuration, listMilestones, milestoneTitle, protectedBranch, selectMilestones, statusOf, stopTrees, summarizeTimings, targetOf } from './run-milestones.mjs'
 import { tradeoffLines, tradeoffsOf } from './tradeoffs.mjs'
-import { readUserConfig } from './user-config.mjs'
+import { autopilotEnabled, readUserConfig } from './user-config.mjs'
 
 // The repository this run works on (the current directory's), and the runner
 // next to this file in the package.
@@ -136,7 +136,7 @@ export const USAGE = `用法：run-milestones-auto [驱动脚本的参数] [本�
 
 export function parseArgs(argv) {
   const options = { fixRounds: 2, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackProvider: null, fallbackModel: null, opencodeServer: null,
-    notifyConfig: DEFAULT_CONFIG_FILE, handover: true, autopilot: false, help: false, runnerArgs: [], deprecated: [] }
+    notifyConfig: DEFAULT_CONFIG_FILE, handover: true, autopilot: false, autopilotFlag: null, help: false, runnerArgs: [], deprecated: [] }
   const value = index => {
     if (argv[index] === undefined) throw new Error(`${argv[index - 1]} 需要一个值`)
     return argv[index]
@@ -160,7 +160,8 @@ export function parseArgs(argv) {
       options.deprecated.push('--fixer 已改名为 --fallback-provider（旧名仍然有效）')
     }
     else if (arg === '--no-handover') options.handover = false
-    else if (arg === '--autopilot') options.autopilot = true
+    else if (arg === '--autopilot') { options.autopilot = true; options.autopilotFlag = true }
+    else if (arg === '--no-autopilot') { options.autopilot = false; options.autopilotFlag = false }
     else if (arg === '-h' || arg === '--help') options.help = true
     else options.runnerArgs.push(arg)
   }
@@ -874,6 +875,7 @@ async function main() {
   const argv = process.argv.slice(2)
   const options = parseArgs(argv)
   if (options.help) { process.stdout.write(USAGE); return }
+  options.autopilot = autopilotEnabled({ flag: options.autopilotFlag, user: readUserConfig(options.notifyConfig) })
   for (const note of options.deprecated) process.stderr.write(`⚠ ${note}\n`)
   if (options.runnerArgs.some(arg => arg === '--dry-run' || arg === '--report')) {
     const result = spawnSync(process.execPath, [runnerScript, ...options.runnerArgs], { cwd: root, stdio: 'inherit' })

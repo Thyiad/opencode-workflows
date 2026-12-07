@@ -99,7 +99,7 @@ import {
 } from './fallback.mjs'
 import { PROMPTS, prepareProvider } from './fallback-provider.mjs'
 import { checkRoleEngines, formatRole, requireRoleModels, roleModelId, roleSettings, runRoleTurn } from './role-runner.mjs'
-import { readUserConfig } from './user-config.mjs'
+import { autopilotEnabled, readUserConfig } from './user-config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { tradeoffLines, tradeoffReportSection, tradeoffsOf } from './tradeoffs.mjs'
 import {
@@ -215,7 +215,7 @@ export function parseArgs(argv) {
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
     fixRounds: 1, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackProvider: null, fallbackModel: null, opencodeServer: null, deprecated: [],
     planEditor: null, planReviewer: null, agyModel: null, agyEffort: null,
-    handover: true, acceptDecisions: false, autopilot: false, successMail: true, continueCommand: null, resultsFile: null }
+    handover: true, acceptDecisions: false, autopilot: false, autopilotFlag: null, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     const value = () => {
@@ -253,7 +253,8 @@ export function parseArgs(argv) {
     else if (arg === '--opencode-server') options.opencodeServer = value()
     else if (arg === '--no-handover') options.handover = false
     else if (arg === '--accept-decisions') options.acceptDecisions = true
-    else if (arg === '--autopilot') options.autopilot = true
+    else if (arg === '--autopilot') { options.autopilot = true; options.autopilotFlag = true }
+    else if (arg === '--no-autopilot') { options.autopilot = false; options.autopilotFlag = false }
     else if (arg === '--no-success-mail') options.successMail = false
     else if (arg === '--continue-command') options.continueCommand = value()
     else if (arg === '--results-file') options.resultsFile = resolve(value())
@@ -1690,11 +1691,13 @@ async function main() {
     targets.push({ label: options.spec, path: options.spec })
   }
 
+  const userConfig = readUserConfig(options.notifyConfig)
+  try { options.autopilot = autopilotEnabled({ flag: options.autopilotFlag, user: userConfig }) } catch (error) { fail(error.message) }
   let roles
   try {
     roles = roleSettings({
       flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort },
-      user: readUserConfig(options.notifyConfig),
+      user: userConfig,
     })
   } catch (error) { fail(error.message) }
 

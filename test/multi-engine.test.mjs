@@ -13,6 +13,7 @@ import { parseArgs as parseGatedStages } from '../src/run-gated-stages.mjs'
 import { parseArgs as parseMilestonesAuto } from '../src/run-milestones-auto.mjs'
 import { parseArgs as parseMilestones, parseReviewVerdict, runMilestoneExternal } from '../src/run-milestones.mjs'
 import { roleSettings } from '../src/role-runner.mjs'
+import { autopilotEnabled } from '../src/user-config.mjs'
 
 function git(args, cwd) {
   const res = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true })
@@ -85,6 +86,19 @@ test('fallbackSettings and prepareProvider support agy with agy model names (no 
   assert.equal(provider.problem, null)
   assert.match(provider.describe, /agy -p.*gemini-4-neon-xhigh/u)
   assert.equal(provider.resumeCommand({ id: 'conv-9' }), 'agy -r conv-9')
+})
+
+test('autopilotEnabled resolves --autopilot / --no-autopilot > env > config.env > false', () => {
+  assert.equal(autopilotEnabled({ env: {}, user: {} }), false)
+  assert.equal(autopilotEnabled({ env: {}, user: { AUTOPILOT: 'true' } }), true)
+  assert.equal(autopilotEnabled({ env: { OPENCODE_WORKFLOWS_AUTOPILOT: 'false' }, user: { AUTOPILOT: 'true' } }), false)
+  assert.equal(autopilotEnabled({ flag: false, env: { OPENCODE_WORKFLOWS_AUTOPILOT: 'true' }, user: { AUTOPILOT: 'true' } }), false)
+  assert.equal(autopilotEnabled({ flag: true, env: {}, user: { AUTOPILOT: 'false' } }), true)
+  assert.throws(() => autopilotEnabled({ env: {}, user: { AUTOPILOT: 'maybe' } }), /只能是 true 或 false/u)
+
+  assert.equal(parseRefine(['specs/01-demo', '--no-autopilot']).autopilotFlag, false)
+  assert.equal(parseMilestonesAuto(['--only', '01', '--no-autopilot']).autopilotFlag, false)
+  assert.equal(parseRefineAndRun(['--only', '01', '--no-autopilot']).autopilotFlag, false)
 })
 
 test('CLI flag forwarding across refine-plan, run-milestones, run-milestones-auto, refine-and-run, auto-milestones and run-gated-stages', () => {

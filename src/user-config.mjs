@@ -11,6 +11,7 @@
 //   IMPLEMENTER, CODE_REVIEWER           per-role engine/model for run-milestones (<provider> or <provider>:<model>)
 //   SECURITY_GATE_PROVIDER               security gate engine for run-gated-stages: claude (default) or agy
 //   AGY_MODEL, AGY_EFFORT                default model and effort for any `agy` role that omits `:model`
+//   AUTOPILOT                            true/false: default --autopilot on for refine-plan, refine-and-run, run-milestones-auto
 //
 // The values never enter process.env, so no process a command starts can read
 // the mail password; errors name the line, never its value.
@@ -43,4 +44,21 @@ export function readUserConfig(file = USER_CONFIG_FILE) {
   } catch (error) {
     throw new Error(`用户配置 ${file} 有误：${error.message}`)
   }
+}
+
+export function parseBoolSetting(raw, source = 'AUTOPILOT') {
+  if (raw == null || String(raw).trim() === '') return null
+  const value = String(raw).trim().toLowerCase()
+  if (['1', 'true', 'yes', 'on'].includes(value)) return true
+  if (['0', 'false', 'no', 'off'].includes(value)) return false
+  throw new Error(`${source} 只能是 true 或 false（收到：${raw}）`)
+}
+
+// Resolve autopilot: explicit CLI flag (--autopilot / --no-autopilot) >
+// OPENCODE_WORKFLOWS_AUTOPILOT > config.env AUTOPILOT > false.
+export function autopilotEnabled({ flag = null, env = process.env, user = {} } = {}) {
+  if (typeof flag === 'boolean') return flag
+  const fromEnv = parseBoolSetting(env.OPENCODE_WORKFLOWS_AUTOPILOT, '环境变量 OPENCODE_WORKFLOWS_AUTOPILOT')
+  if (fromEnv !== null) return fromEnv
+  return parseBoolSetting(user.AUTOPILOT, 'config.env 的 AUTOPILOT') ?? false
 }
