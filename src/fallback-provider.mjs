@@ -85,7 +85,7 @@ export const PROMPTS = {
   },
   agy: {
     where: 'This is a headless Antigravity CLI session (`agy -p`), with nobody watching.',
-    takeoverWhere: 'from this computer (`agy -r`) or via Antigravity Remote Control',
+    takeoverWhere: 'from this computer (`agy -r`) or via Antigravity Remote Control (https://antigravity.google.com)',
     sessionNote: HEADLESS_NOTE,
     enforced: false,
     answer: schemaAnswer,
@@ -105,7 +105,7 @@ export const TAKEOVER_HINTS = {
   opencode: '在已配对的手机 OpenCode App 或电脑上的 OpenCode 打开对应项目，在会话列表里按标题找；终端里也可以 opencode --session <会话 ID> <项目目录>。',
   claude: '在对应的项目目录里运行 claude --resume <会话 ID>；要在手机 Claude App → Code 里接手，先在电脑上加 --remote-control 打开它。',
   kimi: '电脑上在对应的项目目录里运行 kimi -r <会话 ID>，或在 Kimi Code 桌面版的会话列表里打开；手机上先在电脑上运行 kimi rc，再打开它给出的链接。',
-  agy: '在对应的项目目录里运行 agy -r <会话 ID>；要开启远程接管，可加 --remote-control。',
+  agy: '手机或网页打开 https://antigravity.google.com（登录同一 Google 账号，通过 agy remote-control 后台服务接管）；电脑上也可在对应项目目录运行 agy -r <会话 ID>。',
 }
 
 // One headless CLI round behind runRound()'s contract. The first round starts a
@@ -158,15 +158,20 @@ export async function prepareProvider({ settings, directory, check = {} }) {
       ...base(id), problem: problem ?? null, endpoint: null, settings,
       describe,
       runRound: request => cliRound(run, { ...request, ownIds: id === 'claude' }),
-      // Nothing to summarise before the mail: Claude/agy reopen the session after it,
-      // Kimi brings Remote Control up so the mail can carry the phone link.
+      // Nothing to summarise before the mail: Claude reopens the session after it;
+      // Kimi and agy bring their background Remote Control daemon up so the mail
+      // can carry the machine/web link, then write the summary headless after it.
       handover: async ({ session, logFile }) => {
         if (id === 'kimi') await kimi.prepareHandover(session, session.directory, dirname(logFile))
+        if (id === 'agy') await agy.prepareHandover(session)
         return { summary: null, error: null, stopped: true, title: session.title }
       },
-      afterMail: (session, cwd) => (id === 'kimi' || cli.canHandover() ? cli.handover(session, cwd ?? session.directory) : Promise.resolve(0)),
+      afterMail: (session, cwd) => {
+        if (id === 'agy') return agy.handover(session, cwd ?? session.directory, { model: settings.agyModel ?? null, effort: settings.agyEffort ?? null })
+        return id === 'kimi' || cli.canHandover() ? cli.handover(session, cwd ?? session.directory) : Promise.resolve(0)
+      },
       sessionLines: ({ session, handedOver = null }) => cli.sessionLines({
-        session, cwd: session.directory, handedOver: Boolean(handedOver) && (id === 'kimi' || cli.canHandover()),
+        session, cwd: session.directory, handedOver: Boolean(handedOver) && (id === 'kimi' || id === 'agy' || cli.canHandover()),
       }),
     }
   }

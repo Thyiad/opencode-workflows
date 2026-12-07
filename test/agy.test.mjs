@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
-  agyArgs, checkAgy, handoverArgs, MAX_INLINE_PROMPT_CHARS, parseAgyOutput,
-  prepareAgyPrompt, resolveAgyBin, sessionLines, validateAgyEffort,
+  agyArgs, checkAgy, ensureRemoteControl, handoverArgs, MAX_INLINE_PROMPT_CHARS, parseAgyOutput,
+  parseRemoteControlStatus, prepareAgyPrompt, prepareHandover, resolveAgyBin, sessionLines, validateAgyEffort,
 } from '../src/agy.mjs'
 
 test('resolveAgyBin honors AGY_BIN, finds agy.exe or agy.cmd shim on Windows, and returns agy on Unix', () => {
@@ -124,10 +124,77 @@ test('parseAgyOutput handles free-form response, structured decision, JSON-in-re
   assert.match(garbage.error, /没有输出可解析的 JSON/u)
 })
 
-test('handoverArgs and sessionLines format agy resume commands', () => {
-  const args = handoverArgs({ id: 'conv-42', title: 'M12' })
-  assert.deepEqual(args.slice(0, 4), ['-r', 'conv-42', '--remote-control', '-i'])
-  const lines = sessionLines({ session: { id: 'conv-42' }, handedOver: true, cwd: '/repo' })
-  assert.ok(lines.some(line => line.includes('agy -r conv-42')))
-  assert.ok(lines.some(line => line.includes('--remote-control')))
+test('parseRemoteControlStatus and ensureRemoteControl handle Windows daemon output and auto-start', async () => {
+  const runningOut = [
+    'TaskName:                             \\AntigravityCliDaemon',
+    'Status:                               Running',
+    'Last Run Time:                        2026/12/7 12:18:33',
+    'Instance name: desktop-pc-void-axis (find it at https://antigravity.google.com)',
+  ].join('\n')
+  assert.deepEqual(parseRemoteControlStatus(runningOut), {
+    running: true,
+    instanceName: 'desktop-pc-void-axis',
+    url: 'https://antigravity.google.com',
+  })
+
+  const stoppedOut = [
+    'Daemon status: not registered',
+    'Instance name: not assigned yet; the daemon generates one on its first start.',
+  ].join('\n')
+  assert.deepEqual(parseRemoteControlStatus(stoppedOut), {
+    running: false,
+    instanceName: null,
+    url: null,
+  })
+
+  // Already running: does not invoke `start`
+  const calls1 = []
+  const already = ensureRemoteControl({
+    env: { AGY_BIN: 'agy' }, platform: 'linux',
+    spawner: (_b, args) => { calls1.push(args); return { status: 0, stdout: runningOut, stderr: '' } },
+  })
+  assert.equal(already.running, true)
+  assert.equal(already.started, false)
+  assert.equal(already.instanceName, 'desktop-pc-void-axis')
+  assert.deepEqual(calls1, [['remote-control', 'status']])
+
+  // Not running -> starts daemon -> re-checks status
+  let started = false
+  const autoStarted = ensureRemoteControl({
+    env: { AGY_BIN: 'agy' }, platform: 'linux',
+    spawner: (_b, args) => {
+      if (args[1] === 'start') { started = true; return { status: 0, stdout: 'started', stderr: '' } }
+      return { status: 0, stdout: started ? runningOut : stoppedOut, stderr: '' }
+    },
+  })
+  assert.equal(autoStarted.running, true)
+  assert.equal(autoStarted.started, true)
+  assert.equal(autoStarted.instanceName, 'desktop-pc-void-axis')
+
+  const session = { id: 'conv-42', directory: '/repo' }
+  await prepareHandover(session, {
+    env: { AGY_BIN: 'agy' }, platform: 'linux',
+    spawner: () => ({ status: 0, stdout: runningOut, stderr: '' }),
+  })
+  assert.equal(session.remoteInstance, 'desktop-pc-void-axis')
+  assert.equal(session.remoteUrl, 'https://antigravity.google.com')
+})
+
+test('handoverArgs and sessionLines format headless summary and remote-control takeover details', () => {
+  const args = handoverArgs({ id: 'conv-42', title: 'M12' }, { model: 'gemini-4-carbon-high' })
+  assert.ok(args.includes('-r'))
+  assert.equal(args[args.indexOf('-r') + 1], 'conv-42')
+  assert.equal(args[args.indexOf('--model') + 1], 'gemini-4-carbon-high')
+  assert.equal(args.at(-2), '-p')
+
+  const withRemote = sessionLines({
+    session: { id: 'conv-42', remoteInstance: 'desktop-pc-void-axis', remoteUrl: 'https://antigravity.google.com' },
+    handedOver: true,
+    cwd: '/repo',
+  })
+  assert.ok(withRemote.some(line => line.includes('desktop-pc-void-axis') && line.includes('https://antigravity.google.com')))
+  assert.ok(withRemote.some(line => line.includes('agy -r conv-42')))
+
+  const withoutRemote = sessionLines({ session: { id: 'conv-42', remoteError: '启动失败' }, handedOver: false, cwd: '/repo' })
+  assert.ok(withoutRemote.some(line => line.includes('agy remote-control start')))
 })

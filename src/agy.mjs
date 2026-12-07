@@ -194,36 +194,134 @@ export function runAgyDecision({
   })
 }
 
-// Only in a terminal: reopen the session interactively with Remote Control.
-export const canHandover = () => Boolean(process.stdin.isTTY && process.stdout.isTTY)
+// Only in a terminal: kept for interface parity; agy handover runs headless
+// through the background `agy remote-control` daemon and works without a TTY.
+export const canHandover = () => true
 
-export function handoverArgs(session) {
-  return ['-r', session.id, '--remote-control', '-i', HANDOVER_PROMPT]
+export const REMOTE_CONTROL_DEFAULT_URL = 'https://antigravity.google.com'
+
+export const HANDOVER_SUMMARY_PROMPT = [
+  '我稍后会在手机或电脑上接手这个会话。请先用简体中文简短交代：',
+  '1. 需要我决定或处理的问题，每项写清选项、各自的后果和你的建议；',
+  '2. 你已经做了什么（一两句）。',
+  '直接按你刚才的结论回答，不要重新调查，也不要修改任何文件，等我答复后再动手。',
+].join('\n')
+
+// Parse `agy remote-control status` output across Windows (Task Scheduler) and Unix.
+export function parseRemoteControlStatus(output) {
+  const text = String(output ?? '')
+  const notRunning = /not registered|not running|stopped|disabled/iu.test(text)
+  const statusLine = /^\s*(?:Daemon\s+)?Status:\s*([^\r\n]+)/imu.exec(text)?.[1]?.trim() ?? null
+  const rawName = /^\s*Instance name:\s*([^\r\n(]+)/imu.exec(text)?.[1]?.trim() ?? ''
+  const instanceName = rawName && !/^not\b/iu.test(rawName) ? rawName : null
+  const matchedUrl = /find it at\s+(https?:\/\/[^\s)]+)/iu.exec(text)?.[1] ?? null
+  const running = !notRunning && (
+    statusLine !== null
+      ? /^(?:Running|active\b)/iu.test(statusLine)
+      : Boolean(instanceName && matchedUrl)
+  )
+  const url = matchedUrl ?? (running ? REMOTE_CONTROL_DEFAULT_URL : null)
+  return { running, instanceName, url }
 }
 
-export function handover(session, cwd) {
+export function remoteControlInfo({ env = process.env, platform = process.platform, spawner = spawnSync } = {}) {
+  try {
+    const bin = resolveAgyBin({ env, platform })
+    const result = spawner(bin, ['remote-control', 'status'], { encoding: 'utf8', timeout: 30_000 })
+    const combined = `${result.stdout ?? ''}\n${result.stderr ?? ''}`
+    return { ...parseRemoteControlStatus(combined), exitCode: result.status, raw: combined.trim() }
+  } catch (error) {
+    return { running: false, instanceName: null, url: null, exitCode: 1, error: error.message }
+  }
+}
+
+// Ensures the background `agy remote-control` daemon is running so the user can
+// take over from web/mobile even after this CLI process exits.
+export function ensureRemoteControl({ env = process.env, platform = process.platform, spawner = spawnSync } = {}) {
+  const current = remoteControlInfo({ env, platform, spawner })
+  if (current.running) {
+    return { running: true, started: false, instanceName: current.instanceName, url: current.url ?? REMOTE_CONTROL_DEFAULT_URL }
+  }
+  let bin
+  try { bin = resolveAgyBin({ env, platform }) } catch (error) { return { running: false, error: error.message } }
+  const start = spawner(bin, ['remote-control', 'start'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 })
+  const after = remoteControlInfo({ env, platform, spawner })
+  if (after.running) {
+    return { running: true, started: true, instanceName: after.instanceName, url: after.url ?? REMOTE_CONTROL_DEFAULT_URL }
+  }
+  const detail = `${start.stdout ?? ''}\n${start.stderr ?? ''}`.trim().split(/\r?\n/u).slice(-4).join(' / ')
+  return {
+    running: false,
+    error: `Antigravity Remote Control 没有启动${detail ? `：${detail.slice(0, 300)}` : ''}（可手动运行 agy remote-control start）`,
+  }
+}
+
+// Before the failure mail: ensure Remote Control daemon is up and attach its
+// instance name and URL to `session` so the mail carries direct takeover details.
+export async function prepareHandover(session, { env = process.env, platform = process.platform, spawner = spawnSync } = {}) {
+  const remote = ensureRemoteControl({ env, platform, spawner })
+  if (remote.running) {
+    session.remoteInstance = remote.instanceName
+    session.remoteUrl = remote.url ?? REMOTE_CONTROL_DEFAULT_URL
+  } else {
+    session.remoteError = remote.error
+  }
+  return session
+}
+
+export function handoverArgs(session, { model = null, effort = null } = {}) {
+  return agyArgs({
+    prompt: HANDOVER_SUMMARY_PROMPT,
+    sessionId: session.id,
+    resume: true,
+    model,
+    effort,
+  })
+}
+
+// After the mail: run one headless turn on `session` to leave a clear Chinese
+// handover summary as its latest message, then exit (daemon keeps it reachable).
+export function handover(session, cwd, { model = null, effort = null } = {}) {
   process.stdout.write([
     '',
-    `接管：打开 Antigravity 会话 ${session.id}，并开启 Remote Control。`,
-    `  终端命令：cd ${cwd} && agy -r ${session.id}`,
+    `接管：Antigravity 会话 ${session.id}，先让它整理需要你决定的事……`,
     '',
   ].join('\n'))
   return new Promise(resolvePromise => {
     let bin
     try { bin = resolveAgyBin() } catch (error) { process.stderr.write(`${error.message}\n`); resolvePromise(1); return }
-    const child = spawn(bin, handoverArgs(session), { cwd, stdio: 'inherit' })
-    child.on('close', code => resolvePromise(code ?? 1))
-    child.on('error', error => { process.stderr.write(`无法启动 agy：${error.message}\n`); resolvePromise(1) })
+    let stdout = ''
+    const child = spawn(bin, handoverArgs(session, { model, effort }), {
+      cwd, stdio: ['ignore', 'pipe', 'inherit'], windowsHide: true, detached: process.platform !== 'win32', env: process.env,
+    })
+    const timer = setTimeout(() => { void killTree(child.pid) }, 10 * 60_000)
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => { stdout += chunk })
+    child.on('close', code => {
+      clearTimeout(timer)
+      const parsed = parseAgyOutput(stdout)
+      if (parsed.response) process.stdout.write(`${parsed.response.trim()}\n`)
+      process.stdout.write(`\n${sessionLines({ session, handedOver: true, cwd }).join('\n')}\n`)
+      resolvePromise(code ?? 1)
+    })
+    child.on('error', error => {
+      clearTimeout(timer)
+      process.stderr.write(`无法启动 agy：${error.message}\n`)
+      process.stdout.write(`\n${sessionLines({ session, handedOver: true, cwd }).join('\n')}\n`)
+      resolvePromise(1)
+    })
   })
 }
 
 export function sessionLines({ session, handedOver, cwd }) {
-  return [
-    `接管 Antigravity 会话（会话 ID ${session.id}）：`,
-    handedOver
-      ? `  远程：电脑上已经用 Remote Control 打开了这个会话（终端窗口关闭后离线）。`
-      : `  远程：先在电脑上运行下面第二条命令开启 Remote Control。`,
-    `  电脑：在 ${cwd} 运行 agy -r ${session.id}`,
-    `  电脑（同时开启 Remote Control）：agy -r ${session.id} --remote-control`,
-  ]
+  const lines = [`接管 Antigravity 会话（会话 ID ${session.id}）：`]
+  if (session.remoteUrl) {
+    const machine = session.remoteInstance ? `选择机器「${session.remoteInstance}」，` : ''
+    lines.push(`  手机/网页：打开 ${session.remoteUrl}，登录同一个 Google 账号，${machine}在会话列表里找会话 ${session.id}（工作目录 ${cwd}）。${handedOver ? '会话最后一条消息是需要你决定的事项。' : ''}电脑关机、休眠或断网时连不上。`)
+  } else {
+    if (session.remoteError) lines.push(`  ${session.remoteError}`)
+    lines.push(`  手机/网页：先在电脑上运行 agy remote-control start，再打开 ${REMOTE_CONTROL_DEFAULT_URL} 登录同一个 Google 账号接管会话。`)
+  }
+  lines.push(`  电脑：在 ${cwd} 运行 agy -r ${session.id}`)
+  return lines
 }

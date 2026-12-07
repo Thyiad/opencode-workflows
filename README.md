@@ -227,7 +227,7 @@ auto-milestones --from 76 --to 80 --max 2 --fix-rounds 2
 | `opencode`（默认） | 你已经在用的 OpenCode 服务上的一个独立会话，见下面各节 | OpenCode 服务 2.1.4 或更高（通常是桌面端运行的那个） | 邮件写明会话标题和 ID，在已配对的手机或电脑上打开同一个会话 |
 | `claude` | 无头的 Claude Code：`claude -p`，结论走 JSON schema | Claude Code 2.1.259 或更高并已登录；手机接管（Remote Control）要用 claude.ai 订阅账号登录，API key 不行 | 发完邮件后，在终端里（要是 TTY）用 Remote Control 打开这个会话：电脑上直接接手，或在手机 Claude App → Code 里接手 |
 | `kimi` | 无头的 Kimi Code：`kimi -p`，结论写进文件 | Kimi Code CLI 2.6.0 或更高并已登录（`npm install -g @moonshot-ai/kimi-code`，再 `kimi login`，和桌面版共用登录）；手机接管（Remote Control）需要 Kimi 付费会员 | 发邮件前启动 Kimi Remote Control，邮件里附手机链接；发完邮件让会话写好待决事项；电脑上 `kimi -r <会话 ID>` 或 Kimi Code 桌面版 |
-| `agy` | 无头的 Antigravity CLI：`agy -p`，结论走 JSON schema | Antigravity CLI（`agy`）已安装并已登录（`agy usage` 正常返回），可直接复用 Google AI Pro 订阅额度 | 发完邮件后，在终端里（要是 TTY）以 `agy -r <会话 ID> --remote-control` 打开接管；也可手动 `agy -r <会话 ID>` |
+| `agy` | 无头的 Antigravity CLI：`agy -p`，结论走 JSON schema | Antigravity CLI（`agy`）已安装并已登录（`agy usage` 正常返回），可直接复用 Google AI Pro 订阅额度 | 发邮件前自动确认/启动 `agy remote-control` 后台守护进程，邮件里附机器实例名和 `https://antigravity.google.com` 入口；发完邮件无头写入中文待决摘要，不依赖终端常开；电脑上也可 `agy -r <会话 ID>` |
 
 按这个顺序取第一个设置了的：`--fallback-provider <名字>`（`refine-and-run`、`auto-milestones` 会传给子命令；旧名 `--fixer` 仍可用）→ 环境变量 `OPENCODE_WORKFLOWS_FALLBACK_PROVIDER`（kimi 分支的旧名 `OPENCODE_WORKFLOWS_FIXER` 仍然认）→ `config.env` 的 `FALLBACK_PROVIDER` → 默认 `opencode`。平时写在 `config.env` 里，所有仓库、所有命令一起生效：
 
