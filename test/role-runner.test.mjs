@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  checkRoleEngines, composeAgyRolePrompt, formatRole,
+  checkRoleEngines, composeAgyRolePrompt, formatRole, opencodeConfigModels,
   parseRoleSpec, requireRoleModels, roleModelId, roleSettings,
 } from '../src/role-runner.mjs'
 
@@ -85,6 +85,48 @@ test('formatRole, roleModelId and checkRoleEngines work without repo model looku
   assert.deepEqual(problems, [])
   assert.equal(opencodeChecked, false, 'pure agy roles do not require opencode')
   assert.equal(agyChecked, true)
+})
+
+test('opencodeConfigModels falls back to OPENCODE_CONFIG_CONTENT for sandbox runs without overriding config.env', () => {
+  const sandboxEnv = {
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      agents: {
+        'plan-editor': { model: 'gogogo/claude-sonnet-5-5' },
+        'plan-reviewer': { model: 'openai/gpt-6.2-sol#high' },
+        implementer: { model: 'aliyun-bailian/deepseek-v4.1-flash-1017#high' },
+        reviewer: { model: 'openai/gpt-6.2-sol#high' },
+      },
+    }),
+  }
+  assert.deepEqual(opencodeConfigModels(sandboxEnv), {
+    planEditor: 'opencode:gogogo/claude-sonnet-5-5',
+    planReviewer: 'opencode:openai/gpt-6.2-sol#high',
+    implementer: 'opencode:aliyun-bailian/deepseek-v4.1-flash-1017#high',
+    codeReviewer: 'opencode:openai/gpt-6.2-sol#high',
+  })
+
+  // Sandbox (no config.env): all 4 roles resolve cleanly to opencode models
+  const sandboxRoles = roleSettings({ env: sandboxEnv, user: {} })
+  assert.equal(sandboxRoles.planEditor.provider, 'opencode')
+  assert.equal(sandboxRoles.planEditor.model, 'gogogo/claude-sonnet-5-5')
+  assert.equal(sandboxRoles.implementer.model, 'aliyun-bailian/deepseek-v4.1-flash-1017#high')
+  assert.deepEqual(requireRoleModels([
+    ['PLAN_EDITOR', sandboxRoles.planEditor],
+    ['PLAN_REVIEWER', sandboxRoles.planReviewer],
+    ['IMPLEMENTER', sandboxRoles.implementer],
+    ['CODE_REVIEWER', sandboxRoles.codeReviewer],
+  ]), [])
+
+  // Local machine (config.env present): config.env takes precedence over OPENCODE_CONFIG_CONTENT
+  const localRoles = roleSettings({ env: sandboxEnv, user: { PLAN_EDITOR: 'agy:gemini-4-neon-high' } })
+  assert.equal(localRoles.planEditor.provider, 'agy')
+  assert.equal(localRoles.planEditor.model, 'gemini-4-neon-high')
+  assert.equal(localRoles.codeReviewer.provider, 'opencode')
+  assert.equal(localRoles.codeReviewer.model, 'openai/gpt-6.2-sol#high')
+
+  // Invalid JSON or legacy `{file:...}` values are safely ignored
+  assert.deepEqual(opencodeConfigModels({ OPENCODE_CONFIG_CONTENT: '{bad json' }), {})
+  assert.deepEqual(opencodeConfigModels({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ agents: { reviewer: { model: '{file:~/.config/opencode/review-model}' } } }) }), {})
 })
 
 test('composeAgyRolePrompt includes read-only enforcement when requested', () => {

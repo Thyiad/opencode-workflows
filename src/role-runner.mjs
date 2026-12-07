@@ -68,8 +68,35 @@ function pickValue(candidates) {
   return candidates.find(([value]) => typeof value === 'string' && value.trim() !== '') ?? [null, '默认值']
 }
 
-// Resolve every role from flags > env > user config > default.
+const OPENCODE_AGENT_BY_ROLE = {
+  planEditor: 'plan-editor',
+  planReviewer: 'plan-reviewer',
+  implementer: 'implementer',
+  codeReviewer: 'reviewer',
+}
+
+// Parse optional `OPENCODE_CONFIG_CONTENT` (JSON injected by sandbox runners
+// such as qwhub) as the lowest-priority fallback for opencode role models.
+export function opencodeConfigModels(env = process.env) {
+  const raw = env?.OPENCODE_CONFIG_CONTENT
+  if (typeof raw !== 'string' || !raw.trim()) return {}
+  let parsed
+  try { parsed = JSON.parse(raw) } catch { return {} }
+  const agents = parsed?.agents
+  if (!agents || typeof agents !== 'object') return {}
+  const models = {}
+  for (const [roleKey, agentName] of Object.entries(OPENCODE_AGENT_BY_ROLE)) {
+    const model = agents[agentName]?.model
+    if (typeof model === 'string' && model.trim() && !model.trim().startsWith('{file:')) {
+      models[roleKey] = `opencode:${model.trim()}`
+    }
+  }
+  return models
+}
+
+// Resolve every role from flags > OPENCODE_WORKFLOWS_* > config.env > OPENCODE_CONFIG_CONTENT > default.
 export function roleSettings({ flags = {}, env = process.env, user = {} } = {}) {
+  const sandboxModels = opencodeConfigModels(env)
   const [agyModelRaw, agyModelSource] = pickValue([
     [flags.agyModel, '--agy-model'],
     [env[ROLE_ENV.agyModel], `环境变量 ${ROLE_ENV.agyModel}`],
@@ -89,6 +116,7 @@ export function roleSettings({ flags = {}, env = process.env, user = {} } = {}) 
       [flags[key], flagName],
       [env[ROLE_ENV[key]], `环境变量 ${ROLE_ENV[key]}`],
       [user[ROLE_USER_KEYS[key]], `config.env 的 ${ROLE_USER_KEYS[key]}`],
+      [sandboxModels[key], '环境变量 OPENCODE_CONFIG_CONTENT'],
     ])
     const parsed = parseRoleSpec(raw, { allowed, defaultProvider, source })
     if (parsed.provider === 'agy') {
