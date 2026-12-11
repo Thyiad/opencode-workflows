@@ -402,6 +402,9 @@ export function successReport(report) {
     for (const item of report.completed) lines.push(`  ${item.title}（${item.rel}）`)
     lines.push('')
   }
+  if (report.arbitrations?.length) {
+    lines.push('审查意见经仲裁取舍（请抽查被驳回、降级的意见，并处理需人工决定的问题）：', ...report.arbitrations.map(file => `  ${file}`), '')
+  }
   if (report.commits.length) lines.push(...commitLines(report), '')
   if (report.rounds.length) lines.push('兜底会话修复了什么：', ...roundLines(report.rounds), '', ...tradeoffLines(tradeoffsOf(report.rounds)))
   lines.push('耗时（本次运行的全部尝试）：', ...timingLines(report), '', `命令：${report.command}`)
@@ -446,6 +449,9 @@ export function failureReport(report) {
     for (const item of report.completed) lines.push(`  ${item.title}（${item.rel}）`)
     lines.push('')
   }
+  if (report.arbitrations?.length) {
+    lines.push('已完成的里程碑里，审查意见经仲裁取舍（请抽查被驳回、降级的意见，并处理需人工决定的问题）：', ...report.arbitrations.map(file => `  ${file}`), '')
+  }
   if (report.commits.length) lines.push(...commitLines(report), '')
   lines.push('耗时（本次运行的全部尝试）：', ...timingLines(report), '', `命令：${report.command}`)
   return { subject, text: `${lines.join('\n')}\n` }
@@ -486,9 +492,11 @@ export async function autoRun(options, deps) {
       if (handedOver?.title) session.title = handedOver.title
       if (deps.interrupted()) return { outcome: 'interrupted', session }
     }
+    const completed = scope.filter(item => !doneAtStart.has(item.name) && deps.status(item) === 'done')
     const report = {
       command: deps.command, repoRoot: deps.repoRoot, mailTag: deps.mailTag, branch: deps.branch(), scope, rounds, startedAt, finishedAt: deps.now(),
-      completed: scope.filter(item => !doneAtStart.has(item.name) && deps.status(item) === 'done'),
+      completed,
+      arbitrations: completed.map(item => deps.arbitrationOf?.(item) ?? null).filter(Boolean),
       commits: repos
         .map(cwd => ({ cwd, upstream: deps.upstreamName(cwd), lines: deps.commitsSince(cwd, startHeads.get(cwd)) }))
         .filter(entry => entry.lines.length),
@@ -745,6 +753,12 @@ function createDeps({ mailConfig, command, config, fallback, options }) {
       process.stdout.write(`已清除 ${relative(root, file) || file} 里的 APPROVED，让 agent 重新接手。\n`)
     },
     stopFor: () => config.autopilot?.stopFor ?? [],
+    // The arbitration record a milestone committed (run-milestones, CODE_ARBITER), or null.
+    arbitrationOf: milestone => {
+      const target = targetOf(milestone)
+      const file = join(target.cwd, target.spec, 'ARBITRATION.md')
+      return existsSync(file) ? (relative(root, file) || file).split(sep).join('/') : null
+    },
     // The milestone's notes file, where --autopilot records what it settled: null when there is none.
     notesHash: milestone => {
       const target = targetOf(milestone)

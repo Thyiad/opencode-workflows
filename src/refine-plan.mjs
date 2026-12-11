@@ -35,6 +35,13 @@
 //      from round 2 (exit code 3, stopped.json in the record directory): on the
 //      same growth limit, or when a blocking issue of the last round continues
 //      (`[延续 R<k>-<m>]`) a blocking issue of the round before.
+//      Review arbitration (optional: PLAN_ARBITER in config.env, or
+//      --plan-arbiter; unset or `off` disables it): when the reviewer returns
+//      CHANGES_REQUESTED, a read-only arbiter rules on every blocking issue
+//      (采纳 / 降级 / 驳回 / 需人工决定) into round-<n>-arbiter.md. Only accepted
+//      issues go to the editor; accepting none approves the round (the last
+//      round too). The ruling replaces the review for the verdict, the blocking
+//      issues and the convergence checks, and the report lists every ruling.
 //   6. when the user is still needed, the session stops working on its own and
 //      sums up what is left to decide (unless --no-handover); then send an
 //      email (notify-mail.mjs settings, when present) that names the session,
@@ -98,13 +105,13 @@ import {
   recordSession, runId as newRunId, sessionEnvironment, sessionLines, sessionTitle, unattendedRules,
 } from './fallback.mjs'
 import { PROMPTS, prepareProvider } from './fallback-provider.mjs'
-import { checkRoleEngines, formatRole, requireRoleModels, roleModelId, roleSettings, runRoleTurn } from './role-runner.mjs'
+import { arbiterAgent, checkRoleEngines, formatRole, requireRoleModels, roleModelId, roleSettings, runRoleTurn } from './role-runner.mjs'
 import { autopilotEnabled, readUserConfig } from './user-config.mjs'
 import { DEFAULT_CONFIG_FILE, loadMailConfig, sendMail } from './notify-mail.mjs'
 import { tradeoffLines, tradeoffReportSection, tradeoffsOf } from './tradeoffs.mjs'
 import {
   MILESTONE_NUMBER, acceptanceCommands, crossRepoTarget, formatDuration, installInterruptHandler, listMilestones,
-  milestoneTitle, parseNumberSpec, readProcessTable, selectMilestones, splitFrontmatter, stoppedNote, trackCancel, trackRoot,
+  milestoneTitle, parseNumberSpec, arbiterVerdict, readOnlyVerdictTurn, readProcessTable, selectMilestones, splitFrontmatter, stoppedNote, trackCancel, trackRoot,
 } from './run-milestones.mjs'
 
 // The current directory's repository: paths are shown relative to it.
@@ -118,6 +125,7 @@ const NOT_DOCUMENTS = new Set(['STATUS', REPORT_FILE])
 export const EDITABLE = ['specs', 'docs', LOGS]
 const COMMAND = 'refine-plan'
 const REVIEWER = 'plan-reviewer'
+const ARBITER = 'plan-arbiter'
 // Convergence: review rounds of one plan since its last approval (or --fresh)
 // before the user takes over, and how many percent each document in scope may
 // grow meanwhile (--max-growth, 0 = no limit). The growth limit is checked over
@@ -156,6 +164,8 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --config <文件>               用户配置（邮件、兜底和角色引擎），默认 ~/.opencode-workflows/config.env；旧名 --notify-config 仍可用
   --plan-editor <引擎[:模型]>   plan-editor 引擎：opencode（默认）或 agy（如 agy:gemini-4-neon-high）；平时写在 config.env 的 PLAN_EDITOR
   --plan-reviewer <引擎[:模型]> plan-reviewer 引擎：opencode（默认）或 agy（如 agy:gemini-4-neon-xhigh）；平时写在 config.env 的 PLAN_REVIEWER
+  --plan-arbiter <引擎[:模型]>  评审仲裁：评审给出 CHANGES_REQUESTED 后逐条取舍，只把采纳的问题交给 plan-editor，一条不采纳即通过；
+                                默认不启用，平时写在 config.env 的 PLAN_ARBITER；off 临时关闭
   --agy-model <模型>            agy 角色未写 :模型 时的默认模型（config.env 的 AGY_MODEL）
   --agy-effort <档位>           agy 角色的 --effort（low|medium|high|xhigh|max，config.env 的 AGY_EFFORT）
   --fallback-provider <名字>    这次用谁兜底：opencode、claude、kimi 或 agy（优先级见下）；旧名 --fixer 仍可用
@@ -214,7 +224,7 @@ export function parseArgs(argv) {
   const options = { spec: null, maxRounds: DEFAULT_MAX_ROUNDS, maxTotalRounds: DEFAULT_MAX_TOTAL_ROUNDS, maxGrowth: DEFAULT_MAX_GROWTH, fresh: false, also: [], dryRun: false, help: false, start: false, check: null, finish: null,
     only: null, from: null, to: null, agentTimeoutHours: 6, stallMinutes: 10, stallCpuSeconds: 10, notifyConfig: DEFAULT_CONFIG_FILE,
     fixRounds: 1, fallbackTimeoutMinutes: DEFAULT_TIMEOUT_MINUTES, fallbackProvider: null, fallbackModel: null, opencodeServer: null, deprecated: [],
-    planEditor: null, planReviewer: null, agyModel: null, agyEffort: null,
+    planEditor: null, planReviewer: null, planArbiter: null, agyModel: null, agyEffort: null,
     handover: true, acceptDecisions: false, autopilot: false, autopilotFlag: null, successMail: true, continueCommand: null, resultsFile: null }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
@@ -237,6 +247,7 @@ export function parseArgs(argv) {
     else if (arg === '--config' || arg === '--notify-config') options.notifyConfig = resolve(value())
     else if (arg === '--plan-editor') options.planEditor = value()
     else if (arg === '--plan-reviewer') options.planReviewer = value()
+    else if (arg === '--plan-arbiter') options.planArbiter = value()
     else if (arg === '--agy-model') options.agyModel = value()
     else if (arg === '--agy-effort') options.agyEffort = value()
     else if (arg === '--fallback-provider') options.fallbackProvider = value()
@@ -372,9 +383,16 @@ export function section(text, heading) {
   return lines.slice(start + 1, end < 0 ? undefined : end).join('\n').trim()
 }
 
-// Distinct issue IDs (R<round>-<n>) in the review's blocking section.
+// Distinct issue IDs (R<round>-<n>) in the review's blocking section: those
+// that start a `###` heading, as reviewers and arbiters are told to write them
+// (an ID mentioned in the body, e.g. "不要做：别按 R1-2 …", is not one of them).
+// A section without any `###` heading falls back to every ID it mentions.
 export function blockingIssueIds(review, round) {
-  const ids = section(review, '阻塞问题').match(new RegExp(`R${round}-\\d+`, 'gu')) ?? []
+  const text = section(review, '阻塞问题')
+  const headings = text.split('\n').map(line => line.trim()).filter(line => /^###\s/u.test(line))
+  const ids = headings.length > 0
+    ? headings.map(line => new RegExp(`^###\\s+[*_]*(R${round}-\\d+)`, 'u').exec(line)?.[1]).filter(Boolean)
+    : text.match(new RegExp(`R${round}-\\d+`, 'gu')) ?? []
   return [...new Set(ids)]
 }
 
@@ -525,14 +543,14 @@ export function sizeTrend({ baseline, rounds = [], current }) {
   return lines.length > 0 ? lines.join('<br>') : `未变（${Object.values(current).reduce((sum, size) => sum + size, 0)} 字节）`
 }
 
-export function renderReport({ title, date, reviewerModels, editorModel, runDir, outcome, rounds, body, unresolved, diff, durationMs,
+export function renderReport({ title, date, reviewerModels, arbiterModels = [], editorModel, runDir, outcome, rounds, body, unresolved, diff, durationMs,
   problems = [], decisions = [], reviewed = null, sizes = null }) {
   const stats = diffStat(diff)
   const lines = [
     `# ${title}：plan 自动评审与修改记录`,
     '',
     `> 由 \`refine-plan\` 生成于 ${date}。这是修改记录，**不是需求**：实现以同目录的 plan.md 为准。`,
-    `> 评审：${reviewerModels.map(model => `\`${model}\``).join('、') || '尚未调用'}；修改：\`${editorModel}\`。各轮原文在本地 \`${runDir}\`（不提交）。`,
+    `> 评审：${reviewerModels.map(model => `\`${model}\``).join('、') || '尚未调用'}；${arbiterModels.length > 0 ? `仲裁：${arbiterModels.map(model => `\`${model}\``).join('、')}；` : ''}修改：\`${editorModel}\`。各轮原文在本地 \`${runDir}\`（不提交）。`,
     '',
     ...(reviewed ? [`<!-- ${REVIEWED_MARK} ${JSON.stringify(reviewed)} -->`, ''] : []),
     '| 项目 | 结果 |',
@@ -547,9 +565,19 @@ export function renderReport({ title, date, reviewerModels, editorModel, runDir,
     '',
     '| 轮次 | 评审模型 | 结论 | 阻塞问题 | 修改方回应 |',
     '|---|---|---|---|---|',
-    ...rounds.map(round => `| ${round.round} | \`${round.model}\` | ${round.verdict} | ${round.issues.length === 0 ? '—' : round.issues.join('、')} | ${round.responseFile ? '已回应' : '—'} |`),
+    ...rounds.map(round => `| ${round.round} | \`${round.model}\` | ${round.arbiterText ? `${round.reviewVerdict} → 仲裁 ${round.verdict}` : round.verdict} | ${round.issues.length === 0 ? '—' : round.issues.join('、')} | ${round.responseFile ? '已回应' : '—'} |`),
     '',
   ]
+  const rulings = rounds.filter(round => round.arbiterText)
+  if (rulings.length > 0) {
+    lines.push(
+      '## 评审仲裁（各轮裁决）',
+      '',
+      '评审给出 CHANGES_REQUESTED 后，仲裁者逐条取舍：只有「采纳」的问题交给了修改方，上表「阻塞问题」一栏也只算采纳的。请抽查被「驳回」「降级」的意见。',
+      '',
+      ...rulings.flatMap(round => [`### 第 ${round.round} 轮（仲裁结论 ${round.verdict}，原文 \`${round.arbiterFile}\`）`, '', section(round.arbiterText, '裁决') || '（仲裁没有写出「## 裁决」一节，请看原文。）', '']),
+    )
+  }
   if (problems.length > 0) {
     lines.push('## 运行检查发现的问题', '', '下面这些说明这次的评审结果不可靠，需要先处理：', '', ...problems.map(problem => `- ${problem}`), '')
   }
@@ -712,7 +740,13 @@ export function readRounds(runDir, cwd = root) {
   return readdirSync(runDir)
     .map(name => /^round-(\d+)-review\.md$/u.exec(name)?.[1]).filter(Boolean).map(Number).sort((left, right) => left - right)
     .map(round => {
-      const text = readFileSync(join(runDir, `round-${round}-review.md`), 'utf8').trim()
+      const reviewText = readFileSync(join(runDir, `round-${round}-review.md`), 'utf8').trim()
+      // The arbiter's ruling, when it gave a usable one, replaces the review for
+      // the verdict, the blocking issues and the convergence checks.
+      const arbiterPath = join(runDir, `round-${round}-arbiter.md`)
+      const ruling = existsSync(arbiterPath) ? readFileSync(arbiterPath, 'utf8').trim() : ''
+      const arbiterText = arbiterVerdict(ruling, { round }) ? ruling : ''
+      const text = arbiterText || reviewText
       const response = join(runDir, `round-${round}-response.md`)
       const reviewerFile = join(runDir, `round-${round}-reviewer`)
       const documentsFile = join(runDir, `round-${round}-documents.json`)
@@ -722,7 +756,10 @@ export function readRounds(runDir, cwd = root) {
       try { checked = existsSync(documentsFile) ? JSON.parse(readFileSync(documentsFile, 'utf8')) : null } catch { /* no usable --check */ }
       const current = checked && typeof checked.documents === 'object' && checked.documents !== null
       return {
-        round, text, reviewer, model: models[reviewer] ?? reviewer,
+        round, text, reviewText, arbiterText, reviewer, model: models[reviewer] ?? reviewer,
+        reviewVerdict: parseVerdict(reviewText) ?? '无结论',
+        arbiterModel: arbiterText ? models[ARBITER] ?? ARBITER : null,
+        arbiterFile: arbiterText ? `${runRel}/round-${round}-arbiter.md` : null,
         verdict: parseVerdict(text) ?? '无结论', issues: blockingIssueIds(text, round),
         reviewFile: `${runRel}/round-${round}-review.md`,
         responseFile: existsSync(response) ? `${runRel}/round-${round}-response.md` : null,
@@ -857,8 +894,10 @@ export function historyLines(history = []) {
 export function collectDecisions(rounds) {
   const items = []
   for (const round of rounds) {
-    const reviewed = section(round.text, '需人工决定')
+    const reviewed = section(round.reviewText ?? round.text, '需人工决定')
     if (reviewed) items.push({ source: `第 ${round.round} 轮评审`, text: reviewed })
+    const ruled = round.arbiterText ? section(round.arbiterText, '需人工决定') : ''
+    if (ruled) items.push({ source: `第 ${round.round} 轮仲裁`, text: ruled })
     const escalated = round.responseText.split(/^(?=###\s)/mu).filter(block => /^###\s/u.test(block) && /结论[：:]\s*需人工决定/u.test(block))
     if (escalated.length > 0) items.push({ source: `第 ${round.round} 轮修改方`, text: escalated.join('\n').trim() })
   }
@@ -959,7 +998,9 @@ export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems 
       ? '## 概要\n\n（修改方没有写出改动说明，请直接看下面的各轮记录和完整 diff。）'
       : '## 概要\n\n第一轮评审即通过，文档没有改动。'
   }
-  const suggestions = verdict === 'APPROVED' ? section(last.text, '非阻塞建议') : ''
+  const suggestions = verdict === 'APPROVED'
+    ? [section(last.reviewText ?? last.text, '非阻塞建议'), last.arbiterText ? section(last.arbiterText, '非阻塞建议') : ''].filter(Boolean).join('\n\n')
+    : ''
   if (suggestions) body += `\n\n## 最后一轮的非阻塞建议（未处理）\n\n${suggestions}`
   const decisions = collectDecisions(rounds)
   const sizes = {
@@ -969,6 +1010,7 @@ export function finishRun(runDir, { cwd = root, now = new Date(), extraProblems 
   }
   const report = renderReport({
     title: meta.title, date: now.toLocaleString('zh-CN', { hour12: false }), reviewerModels: [...new Set(rounds.map(round => round.model))],
+    arbiterModels: [...new Set(rounds.map(round => round.arbiterModel).filter(Boolean))],
     editorModel: meta.models?.['plan-editor'] ?? 'plan-editor', runDir: repoPath(runDir, cwd), outcome, rounds, body, problems, decisions,
     unresolved: verdict !== 'CHANGES_REQUESTED' ? null : last.text.replace(/^.*\r?\n/u, ''),
     diff, durationMs: now - new Date(meta.startedAt), sizes,
@@ -1057,7 +1099,7 @@ export function pendingKind(result, acceptDecisions = false) {
 
 const KIND_TEXT = {
   failed: 'The run failed: the final check found problems, or opencode did not finish. Its result cannot be trusted.',
-  unresolved: 'The round limit was reached with blocking issues left: see "仍未解决的阻塞问题" in the report and the last `round-<n>-review.md`.',
+  unresolved: 'The round limit was reached with blocking issues left: see "仍未解决的阻塞问题" in the report and the last `round-<n>-review.md` (and `round-<n>-arbiter.md` when it exists: the review arbiter\'s ruling, whose accepted issues are the ones that block).',
   decisions: 'The reviewer approved, but items are marked 需人工决定: see "需人工决定的问题" in the report. They do not block the review, but the plan is not ready to implement until they are settled.',
 }
 
@@ -1295,7 +1337,7 @@ function fail(message) {
 // The plan, its repository, documents and models, checked; shared by the full
 // run, the batch and --start. Throws, so a batch can record one bad spec and go
 // on; the callers turn it into a failure.
-function prepare(options, roles = roleSettings({ flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort }, user: readUserConfig(options.notifyConfig) })) {
+function prepare(options, roles = roleSettings({ flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, planArbiter: options.planArbiter, agyModel: options.agyModel, agyEffort: options.agyEffort }, user: readUserConfig(options.notifyConfig) })) {
   const { repo, spec, placeholder } = locate(options.spec)
   const shown = displaySpec(repo, spec)
   if (existsSync(join(repo, spec, 'STATUS'))) throw new Error(`${shown}/STATUS 已存在：这个规格已经实现过，不再改它的 plan。`)
@@ -1315,6 +1357,7 @@ function prepare(options, roles = roleSettings({ flags: { planEditor: options.pl
   const models = {
     [editor]: roleModelId(roles.planEditor),
     [REVIEWER]: roleModelId(roles.planReviewer),
+    ...(roles.planArbiter ? { [ARBITER]: roleModelId(roles.planArbiter) } : {}),
   }
   const preflight = options.dryRun || options.start
   const planSize = preflight ? loadConfig(repo).planSize : repoPlanSize(repo)
@@ -1341,6 +1384,7 @@ function scopeLines(options, prepared) {
     '范围内的文档：',
     ...documents.map(document => `  ${document}`),
     `执行引擎：${editor}（${formatRole(roles.planEditor)}）↔ ${REVIEWER}（${formatRole(roles.planReviewer)}）`,
+    `评审仲裁：${roles.planArbiter ? `${ARBITER}（${formatRole(roles.planArbiter)}）` : '未启用'}`,
     `最多 ${options.maxRounds} 轮评审`,
     `文档增长上限：${growthLimitText(options.maxGrowth)}`,
     prepared.sizeText,
@@ -1351,7 +1395,7 @@ function scopeLines(options, prepared) {
 
 const growthLimitText = maxGrowth => (maxGrowth > 0 ? `每份文档自上次通过（或 --fresh）以来最多增长 ${maxGrowth}%（--max-growth）` : '不限（--max-growth 0）')
 
-export function externalPlanReviewPrompt({ round, maxRounds, spec, documents, checkText, sizeText, runDirRel }) {
+export function externalPlanReviewPrompt({ round, maxRounds, spec, documents, checkText, sizeText, runDirRel, rulings = [] }) {
   const lines = [
     `# Plan review, round ${round} of at most ${maxRounds}`,
     '',
@@ -1370,9 +1414,13 @@ export function externalPlanReviewPrompt({ round, maxRounds, spec, documents, ch
     lines.push('Read these earlier reviews and responses before you start (oldest first):', '')
     for (let earlier = 1; earlier < round; earlier += 1) {
       lines.push(`- \`${runDirRel}/round-${earlier}-review.md\``)
+      if (rulings.includes(earlier)) lines.push(`- \`${runDirRel}/round-${earlier}-arbiter.md\` (the review arbiter's ruling on that review)`)
       lines.push(`- \`${runDirRel}/round-${earlier}-response.md\``)
     }
     lines.push('')
+    if (rulings.length > 0) {
+      lines.push('An issue the arbiter ruled 驳回, 降级 or 需人工决定 is closed: do NOT raise it again, also not reworded, unless you show a new concrete contradiction in the current documents and say explicitly why the ruling no longer holds. Issues the arbiter ruled 采纳 must now be resolved: verify them.', '')
+    }
   }
   lines.push(
     `Number your issues R${round}-1, R${round}-2, …, and follow the output format in your instructions exactly: the first line of your response is the verdict (\`APPROVED\` or \`CHANGES_REQUESTED\`).`,
@@ -1387,12 +1435,45 @@ export function externalPlanReviewPrompt({ round, maxRounds, spec, documents, ch
   return lines.join('\n')
 }
 
-export function externalPlanRevisePrompt({ round, spec, documents, runDirRel }) {
+export function externalPlanArbiterPrompt({ round, maxRounds, spec, documents, runDirRel, rulings = [] }) {
+  const lines = [
+    `# Plan review arbitration, round ${round} of at most ${maxRounds}`,
+    '',
+    `Milestone directory: \`${spec}\``,
+    'Documents in scope (the editor may change only these):',
+    ...documents.map(doc => `- \`${doc}\``),
+    'Shared rules: `specs/00-conventions.md`',
+    '',
+    `The plan reviewer returned CHANGES_REQUESTED. Its review: \`${runDirRel}/round-${round}-review.md\`. Read it in full, verify each blocking issue against the documents and the repository, and rule on every one as your instructions say.`,
+  ]
+  if (round > 1) {
+    lines.push('', 'Earlier rounds (oldest first): stay consistent with your earlier rulings, and check that the issues you accepted are now resolved.')
+    for (let earlier = 1; earlier < round; earlier += 1) {
+      lines.push(`- \`${runDirRel}/round-${earlier}-review.md\``)
+      if (rulings.includes(earlier)) lines.push(`- \`${runDirRel}/round-${earlier}-arbiter.md\` (your ruling)`)
+      lines.push(`- \`${runDirRel}/round-${earlier}-response.md\``)
+    }
+  }
+  lines.push(
+    '',
+    round >= maxRounds
+      ? 'This is the last review round: if you accept any issue, the run ends unresolved and goes to the user; if you accept none, the plan is approved. The bar is the same as in every round.'
+      : 'If you accept any issue, the editor gets ONLY your ruling and addresses exactly the accepted issues; if you accept none, the plan is approved.',
+    'Copy the heading of every accepted issue exactly, number and any `[延续 R<k>-<m>]` marker included: refine-plan reads them for its convergence checks.',
+    '',
+    'Do not edit any file. Your response MUST begin with a single verdict line (`APPROVED` or `CHANGES_REQUESTED`); return only the ruling text.',
+  )
+  return lines.join('\n')
+}
+
+export function externalPlanRevisePrompt({ round, spec, documents, runDirRel, ruled = false }) {
   return [
     `# Task: revise (round ${round})`,
     '',
     `Milestone directory: \`${spec}\``,
-    `Read the review in \`${runDirRel}/round-${round}-review.md\`, then inspect the documents in scope and the repository as needed.`,
+    ruled
+      ? `Read the review arbiter's ruling in \`${runDirRel}/round-${round}-arbiter.md\` (it rules on the review in \`${runDirRel}/round-${round}-review.md\`, which you may read for detail), then inspect the documents in scope and the repository as needed. Address exactly the issues listed under \`## 阻塞问题\` of the ruling, following each 最小改法 and respecting each 不要做. Issues the ruling marks 驳回, 降级 or 需人工决定 are closed: do not change the documents for them; in \`## 处理结果\` list them with "结论：仲裁驳回" / "结论：仲裁降级" / "结论：仲裁转交人工" and one line each (use "结论：需人工决定" only for an accepted issue you yourself find needs the user).`
+      : `Read the review in \`${runDirRel}/round-${round}-review.md\`, then inspect the documents in scope and the repository as needed.`,
     'You may edit ONLY these documents in scope (never touch any other file, never run git commit/push, and never run `refine-plan` commands):',
     ...documents.map(doc => `- \`${doc}\``),
     '',
@@ -1401,7 +1482,7 @@ export function externalPlanRevisePrompt({ round, spec, documents, runDirRel }) 
   ].join('\n')
 }
 
-export function externalPlanReportPrompt({ spec, documents, runDirRel, rounds }) {
+export function externalPlanReportPrompt({ spec, documents, runDirRel, rounds, rulings = [] }) {
   return [
     '# Task: report',
     '',
@@ -1411,6 +1492,7 @@ export function externalPlanReportPrompt({ spec, documents, runDirRel, rounds })
     ...documents.map(doc => `- Document in scope: \`${doc}\``),
     ...rounds.flatMap(n => [
       `- \`${runDirRel}/round-${n}-review.md\``,
+      ...(rulings.includes(n) ? [`- \`${runDirRel}/round-${n}-arbiter.md\` (the review arbiter's ruling: only its 采纳 issues were sent to the editor; list its 驳回 and 降级 issues under \`## 未采纳的问题\` as 「仲裁驳回」/「仲裁降级」)`] : []),
       ...(n < rounds.length ? [`- \`${runDirRel}/round-${n}-response.md\``] : []),
     ]),
     '',
@@ -1441,6 +1523,10 @@ export async function refineExternal({ options, prepared, runTurn = runRoleTurn,
   const timeoutMs = options.agentTimeoutHours * 3_600_000
   const reviewerAgentFile = join(repo, '.opencode', 'agents', `${REVIEWER}.md`)
   const editorAgentFile = join(repo, '.opencode', 'agents', `${editor}.md`)
+  const arbiter = roles.planArbiter ? arbiterAgent(repo, ARBITER) : null
+  const rulings = []
+  // The arbiter's read-only check: the records under .plan-refine-logs/ are the runner's own.
+  const docsSnapshot = cwd => new Map([...worktreeSnapshot(cwd)].filter(([path]) => !path.startsWith(`${LOGS}/`)))
   const problems = []
   let anyRevision = false
   const completedRounds = []
@@ -1454,7 +1540,7 @@ export async function refineExternal({ options, prepared, runTurn = runRoleTurn,
     log(`\n→ 第 ${round}/${options.maxRounds} 轮 Plan 评审（${formatRole(roles.planReviewer)}）……\n`)
     const reviewPrompt = externalPlanReviewPrompt({
       round, maxRounds: options.maxRounds, spec, documents,
-      checkText: checked.check.text, sizeText: checked.size, runDirRel,
+      checkText: checked.check.text, sizeText: checked.size, runDirRel, rulings,
     })
     let reviewText = ''
     let reviewFailed = null
@@ -1487,12 +1573,44 @@ export async function refineExternal({ options, prepared, runTurn = runRoleTurn,
     if (reviewText) writeFileSync(join(runDir, `round-${round}-review.md`), `${reviewText}\n`)
     if (reviewFailed) { problems.push(reviewFailed); break }
     completedRounds.push(round)
-    const verdict = parseVerdict(reviewText)
+    let verdict = parseVerdict(reviewText)
     log(`✓ 第 ${round} 轮评审结论：${verdict}\n`)
+
+    // Review arbitration: only the issues the arbiter accepts go to the editor,
+    // and accepting none approves the round (readRounds reads the ruling back).
+    let ruled = false
+    if (verdict === 'CHANGES_REQUESTED' && arbiter) {
+      log(`\n→ 第 ${round}/${options.maxRounds} 轮评审仲裁（${formatRole(roles.planArbiter)}）……\n`)
+      const logBase = join(runDir, `round-${round}-arbiter`)
+      appendFileSync(logFile, `round ${round} arbiter (${roles.planArbiter.provider}): ${logBase}.log\n`)
+      const ruling = await readOnlyVerdictTurn({
+        runTurn, log, what: `第 ${round} 轮评审仲裁`, logBase, parse: text => arbiterVerdict(text, { round }), snapshot: docsSnapshot,
+        request: {
+          role: roles.planArbiter, agentName: arbiter.agentName, agentFile: arbiter.agentFile, inline: arbiter.inline,
+          roleLabel: ARBITER,
+          prompt: externalPlanArbiterPrompt({ round, maxRounds: options.maxRounds, spec, documents, runDirRel, rulings }),
+          cwd: repo, timeoutMs, title: `plan-arbiter ${basename(spec)} R${round}`, onChild: trackRoot,
+        },
+      })
+      if (ruling.mutated.length > 0) { problems.push(`只读的评审仲裁者（第 ${round} 轮）改动了文件：${ruling.mutated.join('、')}`); break }
+      if (ruling.timedOut) { problems.push(`第 ${round} 轮评审仲裁超时（超过 ${options.agentTimeoutHours} 小时）`); break }
+      if (ruling.verdict) {
+        writeFileSync(join(runDir, `round-${round}-arbiter.md`), `${ruling.text}\n`)
+        rulings.push(round)
+        verdict = ruling.verdict
+        ruled = true
+        log(`✓ 第 ${round} 轮仲裁结论：${verdict}${verdict === 'APPROVED' ? '（没有采纳任何阻塞问题，视为评审通过）' : ''}\n`)
+      } else {
+        // Without a usable ruling the round falls back to the raw review, as without an arbiter.
+        if (ruling.text) writeFileSync(join(runDir, `round-${round}-arbiter-invalid.md`), `${ruling.text}\n`)
+        log(`⚠ ${ruling.error}；本轮改用评审原文。\n`)
+        appendFileSync(logFile, `round ${round} arbiter fell back to the raw review: ${ruling.error}\n`)
+      }
+    }
     if (verdict === 'APPROVED' || round === options.maxRounds) break
 
     log(`\n→ 第 ${round}/${options.maxRounds} 轮修改 plan（${formatRole(roles.planEditor)}）……\n`)
-    const revisePrompt = externalPlanRevisePrompt({ round, spec, documents, runDirRel })
+    const revisePrompt = externalPlanRevisePrompt({ round, spec, documents, runDirRel, ruled })
     const editLog = join(runDir, `round-${round}-editor.log`)
     appendFileSync(logFile, `round ${round} editor (${roles.planEditor.provider}): ${editLog}\n`)
     const editTurn = await runTurn({
@@ -1518,7 +1636,7 @@ export async function refineExternal({ options, prepared, runTurn = runRoleTurn,
     const reportTurn = await runTurn({
       role: roles.planEditor, agentName: editor, agentFile: editorAgentFile,
       roleLabel: `${editor} (report)`, readOnly: true,
-      prompt: externalPlanReportPrompt({ spec, documents, runDirRel, rounds: completedRounds }),
+      prompt: externalPlanReportPrompt({ spec, documents, runDirRel, rounds: completedRounds, rulings }),
       cwd: repo, logFile: join(runDir, 'report-editor.log'), timeoutMs,
       title: `plan-report ${basename(spec)}`, onChild: trackRoot,
     })
@@ -1699,7 +1817,7 @@ async function main() {
   let roles
   try {
     roles = roleSettings({
-      flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort },
+      flags: { planEditor: options.planEditor, planReviewer: options.planReviewer, planArbiter: options.planArbiter, agyModel: options.agyModel, agyEffort: options.agyEffort },
       user: userConfig,
     })
   } catch (error) { fail(error.message) }
@@ -1743,11 +1861,12 @@ async function main() {
     return
   }
 
-  const modelProblems = requireRoleModels([['PLAN_EDITOR', roles.planEditor], ['PLAN_REVIEWER', roles.planReviewer]])
+  const activeRoles = [['PLAN_EDITOR', roles.planEditor], ['PLAN_REVIEWER', roles.planReviewer], ...(roles.planArbiter ? [['PLAN_ARBITER', roles.planArbiter]] : [])]
+  const modelProblems = requireRoleModels(activeRoles)
   if (modelProblems.length > 0) fail(modelProblems.join('\n'))
-  const engineProblems = checkRoleEngines([roles.planEditor, roles.planReviewer])
+  const engineProblems = checkRoleEngines(activeRoles.map(([, role]) => role))
   if (engineProblems.length > 0) fail(engineProblems.join('\n'))
-  if (roles.planEditor.provider === 'opencode' || roles.planReviewer.provider === 'opencode') {
+  if (activeRoles.some(([, role]) => role.provider === 'opencode')) {
     try { await readProcessTable() } catch (error) {
       fail(`看门狗读不到进程表：${error.message}\n  请在能运行 ${process.platform === 'win32' ? 'PowerShell 和 WMI' : 'ps'} 的终端里启动。`)
     }
@@ -1847,6 +1966,7 @@ export function refineCommand(options, shown) {
     ...(options.maxGrowth !== DEFAULT_MAX_GROWTH ? ['--max-growth', String(options.maxGrowth)] : []),
     ...(options.planEditor ? ['--plan-editor', options.planEditor] : []),
     ...(options.planReviewer ? ['--plan-reviewer', options.planReviewer] : []),
+    ...(options.planArbiter ? ['--plan-arbiter', options.planArbiter] : []),
     ...(options.agyModel ? ['--agy-model', options.agyModel] : []),
     ...(options.agyEffort ? ['--agy-effort', options.agyEffort] : []),
     ...options.also.flatMap(path => ['--also', path])].join(' ')

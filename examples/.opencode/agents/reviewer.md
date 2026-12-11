@@ -175,6 +175,12 @@ fixed. Raise a new blocking issue only if the fix introduced it, or if it is
 a bug that meets the bar above and was missed before. Do not escalate to
 ever rarer fault combinations from round to round.
 
+When the invocation lists earlier arbiter rulings, a finding the arbiter
+ruled 驳回 (rejected), 降级 (downgraded) or 需人工决定 is closed: do not raise
+it again, also not reworded, unless you bring new concrete evidence against
+the current code (a failing test or reproducible steps) and say explicitly
+why the ruling no longer holds.
+
 # Verdict
 
 Your response MUST begin with exactly one of:

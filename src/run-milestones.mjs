@@ -12,6 +12,15 @@
 //   4. commit everything as one milestone commit, then continue with the next
 // Any failure stops the run with a hint on how to resume.
 //
+// Review arbitration (optional: CODE_ARBITER in config.env, or --code-arbiter;
+// unset or `off` disables it): when the independent code reviewer returns
+// CHANGES_REQUESTED, a read-only arbiter rules on every blocking finding
+// (采纳 / 降级 / 驳回 / 需人工决定) and prescribes the minimal fix. Only accepted
+// findings go back to the implementer; accepting none counts as approval (in
+// the last round too). The next reviewer is told that rejected findings are
+// closed. Every ruling is appended to specs/NN-*/ARBITRATION.md, committed with
+// the milestone for the human review. A failed ruling falls back to the raw review.
+//
 // Cross-repository milestones: a plan.md containing
 //   <!-- milestone-repo: ../OPOC -->
 //   <!-- milestone-spec: specs/harness-api -->
@@ -86,7 +95,7 @@ import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isMain, loadConfig, missingEnv, repoRootOf } from './config.mjs'
 import { DEFAULT_CONFIG_FILE } from './notify-mail.mjs'
-import { checkRoleEngines, formatRole, requireRoleModels, roleSettings, runRoleTurn } from './role-runner.mjs'
+import { arbiterAgent, checkRoleEngines, formatRole, requireRoleModels, roleSettings, runRoleTurn } from './role-runner.mjs'
 import { readUserConfig } from './user-config.mjs'
 
 export const DEFAULT_REVIEW_ROUNDS = 3
@@ -140,7 +149,7 @@ export function continueSelection(selected, number, restricted) {
 export function parseArgs(argv) {
   const options = { from: null, to: null, only: null, dryRun: false, push: false, allowDirty: false, allowMain: false, resume: false, review: false,
     report: false, agentTimeoutHours: 6, commandTimeoutMinutes: 45, stallMinutes: 10, stallCpuSeconds: 10,
-    notifyConfig: DEFAULT_CONFIG_FILE, implementer: null, codeReviewer: null, agyModel: null, agyEffort: null, reviewRounds: DEFAULT_REVIEW_ROUNDS }
+    notifyConfig: DEFAULT_CONFIG_FILE, implementer: null, codeReviewer: null, codeArbiter: null, agyModel: null, agyEffort: null, reviewRounds: DEFAULT_REVIEW_ROUNDS }
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index]
     if (arg === '--from') options.from = argv[++index]
@@ -160,6 +169,7 @@ export function parseArgs(argv) {
     else if (arg === '--config' || arg === '--notify-config') options.notifyConfig = resolve(argv[++index])
     else if (arg === '--implementer') options.implementer = argv[++index]
     else if (arg === '--code-reviewer') options.codeReviewer = argv[++index]
+    else if (arg === '--code-arbiter') options.codeArbiter = argv[++index]
     else if (arg === '--agy-model') options.agyModel = argv[++index]
     else if (arg === '--agy-effort') options.agyEffort = argv[++index]
     else if (arg === '--review-rounds') options.reviewRounds = Number(argv[++index])
@@ -497,7 +507,23 @@ export function parseReviewVerdict(text) {
   return bare === 'APPROVED' || bare === 'CHANGES_REQUESTED' ? bare : null
 }
 
-export function externalImplementPrompt({ basePrompt, spec, round, maxReviewRounds, reviewFile = null }) {
+// An arbiter's verdict, only when it agrees with its own body: CHANGES_REQUESTED
+// needs at least one accepted issue (`### R<round>-<n>` under `## 阻塞问题`),
+// APPROVED needs none. A ruling that contradicts itself counts as no verdict,
+// so it is retried once and then the round falls back to the raw review.
+export function arbiterVerdict(text, { round }) {
+  const verdict = parseReviewVerdict(text)
+  if (!verdict) return null
+  const lines = String(text ?? '').split(/\r?\n/u)
+  const start = lines.findIndex(line => /^##\s+阻塞问题\s*$/u.test(line.trim()))
+  const end = start < 0 ? -1 : lines.findIndex((line, index) => index > start && /^##\s/u.test(line.trim()))
+  const blocking = start < 0 ? [] : lines.slice(start + 1, end < 0 ? undefined : end).map(line => line.trim())
+  const accepted = blocking.some(line => new RegExp(`^###\\s+[*_]*R${round}-\\d+`, 'u').test(line))
+  if (verdict === 'CHANGES_REQUESTED') return accepted ? verdict : null
+  return blocking.some(line => /^###\s/u.test(line)) ? null : verdict
+}
+
+export function externalImplementPrompt({ basePrompt, spec, round, maxReviewRounds, reviewFile = null, rulingFile = null }) {
   const lines = [
     basePrompt.trim(),
     '',
@@ -509,7 +535,14 @@ export function externalImplementPrompt({ basePrompt, spec, round, maxReviewRoun
     '- After you exit, `run-milestones` automatically runs the independent code reviewer, feeds any blocking findings back to you on the next round, writes `STATUS` once approved, and executes every acceptance command before committing.',
     '- Do not commit, push, or edit `plan.md`.',
   ]
-  if (round > 1 && reviewFile) {
+  if (round > 1 && rulingFile) {
+    lines.push(
+      '',
+      `## Arbitrated Review Feedback From Round ${round - 1}`,
+      '',
+      `Read \`${rulingFile}\` in full: it is the review arbiter's ruling on the independent review${reviewFile ? ` \`${reviewFile}\`` : ''}. Fix exactly the findings listed under \`## 阻塞问题\`, following each 最小改法 and respecting each 不要做. Findings the ruling marks 驳回, 降级 or 需人工决定 are closed: do not change code for them, and do not add machinery beyond what the ruling asks for. Re-run affected validation checks, and then end your response.`,
+    )
+  } else if (round > 1 && reviewFile) {
     lines.push(
       '',
       `## Independent Review Feedback From Round ${round - 1}`,
@@ -520,7 +553,7 @@ export function externalImplementPrompt({ basePrompt, spec, round, maxReviewRoun
   return `${lines.join('\n')}\n`
 }
 
-export function externalCodeReviewPrompt({ spec, round, maxReviewRounds, previousReviews = [] }) {
+export function externalCodeReviewPrompt({ spec, round, maxReviewRounds, previousReviews = [], previousRulings = [] }) {
   const lines = [
     `# Independent Code Review, round ${round} of at most ${maxReviewRounds}`,
     '',
@@ -543,13 +576,106 @@ export function externalCodeReviewPrompt({ spec, round, maxReviewRounds, previou
       'Earlier review rounds (oldest first; verify previous blocking issues and watch for repeating defect families):',
       ...previousReviews.map(file => `- \`${file}\``),
     ] : []),
+    ...(previousRulings.length > 0 ? [
+      '',
+      'Earlier arbiter rulings on those reviews (oldest first). A finding ruled 驳回, 降级 or 需人工决定 there is closed: do NOT raise it again, also not reworded, unless you bring new concrete evidence against the current code (a failing test or reproducible steps) and say explicitly why the ruling no longer holds. Findings ruled 采纳 must now be fixed: verify them.',
+      ...previousRulings.map(file => `- \`${file}\``),
+    ] : []),
     '',
+    `Number each blocking issue \`R${round}-<n>\` (R${round}-1, R${round}-2, …) at the start of its heading.`,
     'Do NOT modify, create, or delete any file in the repository.',
     'Follow your review instructions strictly: your response MUST begin with a single verdict line (`APPROVED` or `CHANGES_REQUESTED`).',
   ]
   return `${lines.join('\n')}\n`
 }
 
+export function externalCodeArbiterPrompt({ spec, round, maxReviewRounds, reviewFile, previousReviews = [], previousRulings = [] }) {
+  const lines = [
+    `# Review arbitration, round ${round} of at most ${maxReviewRounds}`,
+    '',
+    `Milestone directory: \`${spec}\``,
+    `Plan: \`${spec}/plan.md\``,
+    'Shared rules: `specs/00-conventions.md`',
+    'Final acceptance owner: run-milestones.',
+    '',
+    `The independent code reviewer returned CHANGES_REQUESTED. Its review: \`${reviewFile}\`. Read it in full, verify each blocking finding against the actual repository (staged and unstaged diffs, untracked files), and rule on every one as your instructions say.`,
+    ...(previousReviews.length > 0 ? [
+      '',
+      'Earlier reviews (oldest first):',
+      ...previousReviews.map(file => `- \`${file}\``),
+    ] : []),
+    ...(previousRulings.length > 0 ? [
+      '',
+      'Your earlier rulings (oldest first): stay consistent with them, and check that the findings you accepted are now fixed.',
+      ...previousRulings.map(file => `- \`${file}\``),
+    ] : []),
+    '',
+    round >= maxReviewRounds
+      ? 'This is the last review round: if you accept any finding, the milestone stops and goes to a human; if you accept none, it proceeds to the final acceptance commands. The bar is the same as in every round.'
+      : 'If you accept any finding, the implementer gets ONLY your ruling (not the raw review) and fixes exactly the accepted findings; if you accept none, the milestone proceeds to the final acceptance commands.',
+    '',
+    'Do NOT modify, create, or delete any file in the repository.',
+    'Your response MUST begin with a single verdict line (`APPROVED` or `CHANGES_REQUESTED`), followed by the sections in your instructions.',
+  ]
+  return `${lines.join('\n')}\n`
+}
+
+// The audit trail of the arbitration in the milestone directory: committed with
+// the milestone, so the human review can spot-check what was rejected.
+export const ARBITRATION_FILE = 'ARBITRATION.md'
+
+export function arbitrationEntry({ round, maxRounds, verdict, rulingText, reviewer, arbiter, reviewFile, rulingFile, at = new Date() }) {
+  const body = String(rulingText ?? '').replace(/^.*(?:\r?\n|$)/u, '').trim()
+    .replace(/^(#{2,5})(\s)/gmu, '#$1$2')
+  return [
+    `## ${at.toISOString()} · 第 ${round}/${maxRounds} 轮 · 仲裁结论：${verdict}`,
+    '',
+    `- 审查：${reviewer}；仲裁：${arbiter}`,
+    `- 原文（本地，不提交）：审查 \`${reviewFile}\`，裁决 \`${rulingFile}\``,
+    '',
+    body,
+    '',
+  ].join('\n')
+}
+
+const ARBITRATION_HEADER = [
+  '# 审查仲裁记录',
+  '',
+  '> 由 `run-milestones` 写入：独立代码审查给出 CHANGES_REQUESTED 后，仲裁者（CODE_ARBITER）逐条取舍，只把「采纳」的问题交给 implementer。',
+  '> 人工复核时请抽查被「驳回」「降级」的意见，并处理「需人工决定」的问题。',
+  '',
+  '',
+].join('\n')
+
+export function appendArbitration(file, entry) {
+  appendFileSync(file, `${existsSync(file) ? '' : ARBITRATION_HEADER}${entry}\n`)
+}
+
+// One read-only turn that must answer with a verdict line: retried once on an
+// engine error or a missing verdict; a changed working tree is never retried.
+//   { text, verdict, error, mutated: [paths], timedOut }
+export async function readOnlyVerdictTurn({ runTurn, request, logBase, log = () => {}, what, parse = parseReviewVerdict, snapshot = repoTreeSnapshot }) {
+  let text = ''
+  let error = null
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    const before = snapshot(request.cwd)
+    const turn = await runTurn({ ...request, readOnly: true, logFile: `${logBase}${attempt > 1 ? `-retry${attempt}` : ''}.log` })
+    const mutated = diffSnapshots(before, snapshot(request.cwd))
+    if (mutated.length > 0) return { text: String(turn.output ?? '').trim(), verdict: null, error: `${what}改动了文件：${mutated.join('、')}`, mutated, timedOut: false }
+    if (turn.timedOut) return { text: '', verdict: null, error: `${what}超时`, mutated: [], timedOut: true }
+    if (turn.error) {
+      error = `${what}失败：${turn.error}`
+      if (attempt === 1) { log(`⚠ ${error}，重试一次……\n`); continue }
+      break
+    }
+    text = String(turn.output ?? '').trim()
+    const verdict = parse(text)
+    if (verdict) return { text, verdict, error: null, mutated: [], timedOut: false }
+    error = `${what}没有给出有效结论（首行不是 APPROVED 或 CHANGES_REQUESTED，或与「## 阻塞问题」里的采纳项不一致）`
+    if (attempt === 1) { log(`⚠ ${error}，重试一次……\n`); continue }
+  }
+  return { text, verdict: null, error, mutated: [], timedOut: false }
+}
 function repoTreeSnapshot(cwd) {
   const status = spawnSync('git', ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all'], { cwd, encoding: 'utf8', windowsHide: true })
   const entries = (status.stdout ?? '').split('\0').filter(Boolean)
@@ -585,16 +711,22 @@ export async function runMilestoneExternal({
   const reviewerFile = join(target.cwd, '.opencode', 'agents', 'reviewer.md')
   const baseCommandPrompt = command?.prompt ?? `Implement \`${target.spec}/plan.md\` according to \`specs/00-conventions.md\`.`
   mkdirSync(logsDirPath, { recursive: true })
-  writeFileSync(logFile, `# run-milestones external loop (${milestone.name})\n# implementer: ${formatRole(roles.implementer)}\n# code-reviewer: ${formatRole(roles.codeReviewer)}\n\n`)
+  writeFileSync(logFile, `# run-milestones external loop (${milestone.name})\n# implementer: ${formatRole(roles.implementer)}\n# code-reviewer: ${formatRole(roles.codeReviewer)}\n${roles.codeArbiter ? `# code-arbiter: ${formatRole(roles.codeArbiter)}\n` : ''}\n`)
+  const arbiter = roles.codeArbiter ? arbiterAgent(target.cwd, 'code-arbiter') : null
+  const arbitrationFile = join(target.cwd, target.spec, ARBITRATION_FILE)
+  const inRepo = file => relative(target.cwd, file).split(sep).join('/')
 
   const previousReviews = []
+  const previousRulings = []
   let lastReviewFile = null
+  let lastRulingFile = null
+  let arbitrated = 0
   for (let round = 1; round <= maxRounds; round += 1) {
     if (!(round === 1 && resume.review)) {
       log(`\n→ 第 ${round}/${maxRounds} 轮实现${round > 1 ? '/修复' : ''}（${formatRole(roles.implementer)}）……\n`)
       let prompt = externalImplementPrompt({
         basePrompt: baseCommandPrompt + unattendedNote() + validationNote(),
-        spec: target.spec, round, maxReviewRounds: maxRounds, reviewFile: lastReviewFile,
+        spec: target.spec, round, maxReviewRounds: maxRounds, reviewFile: lastReviewFile, rulingFile: lastRulingFile,
       })
       if (round === 1 && resume.resuming) {
         prompt += resumeNote({ spec: target.spec, changes, previousLog, review: false })
@@ -616,7 +748,8 @@ export async function runMilestoneExternal({
     log(`\n→ 第 ${round}/${maxRounds} 轮独立代码审查（${formatRole(roles.codeReviewer)}）……\n`)
     const reviewPrompt = externalCodeReviewPrompt({
       spec: target.spec, round, maxReviewRounds: maxRounds,
-      previousReviews: previousReviews.map(file => relative(target.cwd, file).split(sep).join('/')),
+      previousReviews: previousReviews.map(inRepo),
+      previousRulings: previousRulings.map(inRepo),
     })
     const reviewFile = join(logsDirPath, `${milestone.name}-round-${round}-review.md`)
     let reviewText = ''
@@ -655,10 +788,57 @@ export async function runMilestoneExternal({
     log(`✓ 第 ${round} 轮代码审查结论：${verdict}（${reviewFile}）\n`)
     if (verdict === 'APPROVED') {
       writeFileSync(join(target.cwd, target.spec, 'STATUS'), 'APPROVED\n')
-      return { ok: true, timedOut: false, rounds: round, agentMs: now() - started, reviewFile }
+      return { ok: true, timedOut: false, rounds: round, agentMs: now() - started, reviewFile, arbitrated }
+    }
+
+    // Review arbitration: the arbiter rules on every blocking finding; only the
+    // accepted ones go back to the implementer, and accepting none approves.
+    lastRulingFile = null
+    if (arbiter) {
+      log(`\n→ 第 ${round}/${maxRounds} 轮审查仲裁（${formatRole(roles.codeArbiter)}）……\n`)
+      const rulingFile = join(logsDirPath, `${milestone.name}-round-${round}-arbiter.md`)
+      const logBase = join(logsDirPath, `${milestone.name}-round-${round}-arbiter`)
+      appendFileSync(logFile, `round ${round} arbiter (${roles.codeArbiter.provider}): ${logBase}.log\n`)
+      const ruling = await readOnlyVerdictTurn({
+        runTurn, log, what: `第 ${round} 轮审查仲裁`, logBase, parse: text => arbiterVerdict(text, { round }),
+        request: {
+          role: roles.codeArbiter, agentName: arbiter.agentName, agentFile: arbiter.agentFile, inline: arbiter.inline,
+          roleLabel: 'code-arbiter',
+          prompt: externalCodeArbiterPrompt({
+            spec: target.spec, round, maxReviewRounds: maxRounds, reviewFile: inRepo(reviewFile),
+            previousReviews: previousReviews.slice(0, -1).map(inRepo), previousRulings: previousRulings.map(inRepo),
+          }),
+          cwd: target.cwd, timeoutMs, title: `${milestone.name} arbiter R${round}`, addDirs: [logsDirPath], onChild: trackRoot,
+        },
+      })
+      if (ruling.mutated.length > 0) return { ok: false, timedOut: false, agentMs: now() - started, error: `只读的审查仲裁者（第 ${round} 轮）改动了文件：${ruling.mutated.join('、')}` }
+      if (ruling.timedOut) return { ok: false, timedOut: true, agentMs: now() - started, error: `code-arbiter 超过 ${options.agentTimeoutHours} 小时没有结束，已终止。` }
+      if (ruling.verdict) {
+        writeFileSync(rulingFile, `${ruling.text}\n`)
+        previousRulings.push(rulingFile)
+        arbitrated += 1
+        appendArbitration(arbitrationFile, arbitrationEntry({
+          round, maxRounds, verdict: ruling.verdict, rulingText: ruling.text,
+          reviewer: formatRole(roles.codeReviewer), arbiter: formatRole(roles.codeArbiter),
+          reviewFile: inRepo(reviewFile), rulingFile: inRepo(rulingFile), at: new Date(now()),
+        }))
+        log(`✓ 第 ${round} 轮仲裁结论：${ruling.verdict}（${rulingFile}）\n`)
+        if (ruling.verdict === 'APPROVED') {
+          log(`仲裁没有采纳任何阻塞问题，视为审查通过；取舍记录在 ${inRepo(arbitrationFile)}。\n`)
+          writeFileSync(join(target.cwd, target.spec, 'STATUS'), 'APPROVED\n')
+          return { ok: true, timedOut: false, rounds: round, agentMs: now() - started, reviewFile, rulingFile, arbitrated }
+        }
+        lastRulingFile = rulingFile
+      } else {
+        // Without a usable ruling the round falls back to the raw review, as without an arbiter.
+        if (ruling.text) writeFileSync(join(logsDirPath, `${milestone.name}-round-${round}-arbiter-invalid.md`), `${ruling.text}\n`)
+        log(`⚠ ${ruling.error}；本轮改用审查原文。\n`)
+        appendFileSync(logFile, `round ${round} arbiter fell back to the raw review: ${ruling.error}\n`)
+      }
     }
   }
-  return { ok: false, timedOut: false, agentMs: now() - started, error: `独立代码审查 ${maxRounds} 轮后仍未通过（最新审查见 ${lastReviewFile}）。` }
+  const latest = lastRulingFile ? `最新审查见 ${lastReviewFile}，仲裁采纳的问题见 ${lastRulingFile}` : `最新审查见 ${lastReviewFile}`
+  return { ok: false, timedOut: false, agentMs: now() - started, arbitrated, error: `独立代码审查 ${maxRounds} 轮后仍未通过（${latest}）。` }
 }
 
 // 2.0.18 is the version the workflow was verified with; earlier v2 releases
@@ -1220,14 +1400,14 @@ async function main() {
   let roles
   try {
     roles = roleSettings({
-      flags: { implementer: options.implementer, codeReviewer: options.codeReviewer, agyModel: options.agyModel, agyEffort: options.agyEffort },
+      flags: { implementer: options.implementer, codeReviewer: options.codeReviewer, codeArbiter: options.codeArbiter, agyModel: options.agyModel, agyEffort: options.agyEffort },
       user: readUserConfig(options.notifyConfig),
     })
   } catch (error) { fail(error.message, null, false) }
 
   const plan = milestones.map(item => ({ ...item, target: targetOf(item) })).map(item => ({ ...item, status: statusOf(item) }))
   process.stdout.write(`分支：${branch}\n`)
-  process.stdout.write(`执行引擎：implementer = ${formatRole(roles.implementer)}，code-reviewer = ${formatRole(roles.codeReviewer)}（最多 ${options.reviewRounds} 轮审查）\n`)
+  process.stdout.write(`执行引擎：implementer = ${formatRole(roles.implementer)}，code-reviewer = ${formatRole(roles.codeReviewer)}，code-arbiter = ${roles.codeArbiter ? formatRole(roles.codeArbiter) : '未启用'}（最多 ${options.reviewRounds} 轮审查）\n`)
   for (const item of plan) {
     const where = item.target.cross ? `  → ${item.target.cwd} ${item.target.spec}` : ''
     process.stdout.write(`  ${item.name}  ${{ done: '✓ 已完成', 'approved-uncommitted': '… 已审查通过，待验收提交', pending: '· 待执行' }[item.status]}${where}\n`)
@@ -1243,9 +1423,10 @@ async function main() {
   if (options.dryRun) return
 
   if (plan.some(entry => entry.status === 'pending')) {
-    const modelProblems = requireRoleModels([['IMPLEMENTER', roles.implementer], ['CODE_REVIEWER', roles.codeReviewer]])
+    const activeRoles = [['IMPLEMENTER', roles.implementer], ['CODE_REVIEWER', roles.codeReviewer], ...(roles.codeArbiter ? [['CODE_ARBITER', roles.codeArbiter]] : [])]
+    const modelProblems = requireRoleModels(activeRoles)
     if (modelProblems.length > 0) fail(modelProblems.join('\n'), null, false)
-    const engineProblems = checkRoleEngines([roles.implementer, roles.codeReviewer])
+    const engineProblems = checkRoleEngines(activeRoles.map(([, role]) => role))
     if (engineProblems.length > 0) fail(engineProblems.join('\n'), null, false)
   }
   let config
@@ -1338,7 +1519,9 @@ async function main() {
     git(['add', '-A', '--', '.'], { cwd: target.cwd })
     const timing = `耗时：实现与审查 ${formatDuration(agentMs)}，验收 ${formatDuration(acceptanceMs)}，合计 ${formatDuration(Date.now() - started)}。`
     const header = commitHeader({ number: milestone.number, title, cross: target.cross, scope: targetConfig.commitScope })
-    const message = `${header}\n\n经 opencode 实现与审查工作流完成并通过验收命令。\nplan：${target.spec}/plan.md\n${timing}`
+    const arbitration = existsSync(join(target.cwd, target.spec, ARBITRATION_FILE))
+      ? `\n审查意见经仲裁取舍，记录见 ${target.spec}/${ARBITRATION_FILE}。` : ''
+    const message = `${header}\n\n经 opencode 实现与审查工作流完成并通过验收命令。\nplan：${target.spec}/plan.md\n${timing}${arbitration}`
     const refused = commitStaged(target.cwd, message)
     // STATUS stays APPROVED: running again re-runs the acceptance commands and commits.
     if (refused) finish('failed', `git commit 失败（${target.cwd}）：\n${refused}\n  改动已暂存，审查已通过；修好后重跑会重新验收再提交。`)

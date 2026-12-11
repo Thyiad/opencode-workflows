@@ -9,6 +9,8 @@
 //   IMPLEMENTER       opencode (default) | agy | <provider>:<model>
 //   CODE_REVIEWER     opencode (default) | agy | <provider>:<model>
 //   SECURITY_GATE_PROVIDER  claude (default) | agy | <provider>:<model>
+//   PLAN_ARBITER      optional (unset/off = disabled) | agy | <provider>:<model>
+//   CODE_ARBITER      optional (unset/off = disabled) | agy | <provider>:<model>
 //   AGY_MODEL         default model for any `agy` role that omits `:model`
 //   AGY_EFFORT        optional `--effort` override for `agy` roles
 //
@@ -18,7 +20,8 @@
 // overrides or ~/.config/opencode/*-model files).
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { checkAgy, runAgy, validateAgyEffort } from './agy.mjs'
 import { formatDuration, killTree, MIN_OPENCODE_VERSION, opencodeVersionSupported, splitFrontmatter, windowsShellCommand } from './run-milestones.mjs'
 
@@ -31,6 +34,8 @@ export const ROLE_ENV = {
   implementer: 'OPENCODE_WORKFLOWS_IMPLEMENTER',
   codeReviewer: 'OPENCODE_WORKFLOWS_CODE_REVIEWER',
   securityGate: 'OPENCODE_WORKFLOWS_SECURITY_GATE_PROVIDER',
+  planArbiter: 'OPENCODE_WORKFLOWS_PLAN_ARBITER',
+  codeArbiter: 'OPENCODE_WORKFLOWS_CODE_ARBITER',
   agyModel: 'OPENCODE_WORKFLOWS_AGY_MODEL',
   agyEffort: 'OPENCODE_WORKFLOWS_AGY_EFFORT',
 }
@@ -41,6 +46,8 @@ export const ROLE_USER_KEYS = {
   implementer: 'IMPLEMENTER',
   codeReviewer: 'CODE_REVIEWER',
   securityGate: 'SECURITY_GATE_PROVIDER',
+  planArbiter: 'PLAN_ARBITER',
+  codeArbiter: 'CODE_ARBITER',
   agyModel: 'AGY_MODEL',
   agyEffort: 'AGY_EFFORT',
 }
@@ -73,7 +80,13 @@ const OPENCODE_AGENT_BY_ROLE = {
   planReviewer: 'plan-reviewer',
   implementer: 'implementer',
   codeReviewer: 'reviewer',
+  planArbiter: 'plan-arbiter',
+  codeArbiter: 'code-arbiter',
 }
+
+// Values that switch an optional role (the arbiters) off explicitly, so a CLI
+// flag or environment variable can override a config.env that enables it.
+const DISABLED_VALUES = new Set(['off', 'none', 'false', '0', 'no', 'disabled'])
 
 // Parse optional `OPENCODE_CONFIG_CONTENT` (JSON injected by sandbox runners
 // such as qwhub) as the lowest-priority fallback for opencode role models.
@@ -111,8 +124,8 @@ export function roleSettings({ flags = {}, env = process.env, user = {} } = {}) 
   ])
   const agyEffort = validateAgyEffort(agyEffortRaw, agyEffortSource)
 
-  const resolve = (key, flagName, { allowed = ROLE_PROVIDERS, defaultProvider = 'opencode' } = {}) => {
-    const [raw, source] = pickValue([
+  const resolve = (key, flagName, { allowed = ROLE_PROVIDERS, defaultProvider = 'opencode', sourceOverride = null } = {}) => {
+    const [raw, source] = sourceOverride ?? pickValue([
       [flags[key], flagName],
       [env[ROLE_ENV[key]], `环境变量 ${ROLE_ENV[key]}`],
       [user[ROLE_USER_KEYS[key]], `config.env 的 ${ROLE_USER_KEYS[key]}`],
@@ -130,6 +143,18 @@ export function roleSettings({ flags = {}, env = process.env, user = {} } = {}) 
     return { ...parsed, effort: null }
   }
 
+  // Optional roles: null when nothing is configured or the value switches it off.
+  const resolveOptional = (key, flagName) => {
+    const [raw, source] = pickValue([
+      [flags[key], flagName],
+      [env[ROLE_ENV[key]], `环境变量 ${ROLE_ENV[key]}`],
+      [user[ROLE_USER_KEYS[key]], `config.env 的 ${ROLE_USER_KEYS[key]}`],
+      [sandboxModels[key], '环境变量 OPENCODE_CONFIG_CONTENT'],
+    ])
+    if (raw == null || DISABLED_VALUES.has(String(raw).trim().toLowerCase())) return null
+    return resolve(key, flagName, { sourceOverride: [raw, source] })
+  }
+
   return {
     agyModel,
     agyEffort,
@@ -138,7 +163,22 @@ export function roleSettings({ flags = {}, env = process.env, user = {} } = {}) 
     implementer: resolve('implementer', '--implementer'),
     codeReviewer: resolve('codeReviewer', '--code-reviewer'),
     securityGate: resolve('securityGate', '--security-gate-provider', { allowed: SECURITY_GATE_PROVIDERS, defaultProvider: 'claude' }),
+    planArbiter: resolveOptional('planArbiter', '--plan-arbiter'),
+    codeArbiter: resolveOptional('codeArbiter', '--code-arbiter'),
   }
+}
+
+// The arbiter agent instructions: the repository's own `.opencode/agents/<name>.md`
+// when it has one, otherwise the copy bundled with this package, so a repository
+// that was set up before the arbiters existed still gets the full instructions.
+// `inline` tells runRoleTurn to put the instructions into the prompt (the
+// OpenCode agent of that name does not exist in the repository).
+export const BUNDLED_AGENTS_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'examples', '.opencode', 'agents')
+
+export function arbiterAgent(cwd, name, { bundledDir = BUNDLED_AGENTS_DIR } = {}) {
+  const own = join(cwd, '.opencode', 'agents', `${name}.md`)
+  if (existsSync(own)) return { agentName: name, agentFile: own, inline: false }
+  return { agentName: null, agentFile: join(bundledDir, `${name}.md`), inline: true }
 }
 
 export function roleModelId(role) {
@@ -265,7 +305,7 @@ export function runOpenCodeTurn({
 // Unified single-turn runner for external loops in refine-plan and run-milestones.
 // Resolves { code, timedOut, output, error, sessionId?, logFile }.
 export async function runRoleTurn({
-  role, agentName = null, agentFile = null, roleLabel = null,
+  role, agentName = null, agentFile = null, roleLabel = null, inline = false,
   readOnly = false, prompt, cwd, logFile, timeoutMs, title = null, addDirs = [], onChild = () => {},
 }) {
   if (role.provider === 'agy') {
@@ -290,7 +330,11 @@ export async function runRoleTurn({
       logFile: result.logFile ?? logFile,
     }
   }
+  // `inline`: the repository has no OpenCode agent of this name, so the default
+  // agent runs with the role instructions in its prompt.
   return runOpenCodeTurn({
-    agentName, model: role.model, prompt, cwd, logFile, timeoutMs, title, onChild,
+    agentName: inline ? null : agentName, model: role.model,
+    prompt: inline ? composeAgyRolePrompt({ agentFile, roleLabel, readOnly, prompt }) : prompt,
+    cwd, logFile, timeoutMs, title, onChild,
   })
 }

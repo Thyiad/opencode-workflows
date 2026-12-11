@@ -88,6 +88,7 @@ From round 2 on, you are given the earlier reviews and the editor's responses. C
 - fixed: do not raise it again;
 - rejected by the editor with a reason: raise it again only if the reason is wrong, and then say precisely why;
 - escalated as `[需人工决定]`: never blocking.
+- ruled 驳回 (rejected), 降级 (downgraded) or 需人工决定 by the review arbiter (`round-<n>-arbiter.md`, when your message lists one): closed. Do not raise it again, also not reworded, unless you show a new concrete contradiction in the current documents, and then say explicitly why the ruling no longer holds.
 
 Do not keep finding new nits round after round. Raise something new only if it is blocking under the rules above. If what remains is not blocking, approve.
 

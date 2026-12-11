@@ -860,7 +860,7 @@ test('a failing final acceptance blocks the commit; the next run re-runs only ac
 
     const runner = join(repositoryRoot, 'src', 'run-milestones.mjs')
     const runOnce = () => new Promise((resolvePromise, reject) => {
-      const child = spawn(process.execPath, [runner, '--only', '01', '--implementer', 'opencode:fake/configured#high', '--code-reviewer', 'opencode:fake/reviewer#high'], {
+      const child = spawn(process.execPath, [runner, '--only', '01', '--implementer', 'opencode:fake/configured#high', '--code-reviewer', 'opencode:fake/reviewer#high', '--code-arbiter', 'off'], {
         cwd: work, env: { ...process.env, OPENCODE_BIN: opencodeBin, FAKE_OPENCODE_CALLS: calls }, stdio: ['ignore', 'pipe', 'pipe'],
       })
       let output = ''

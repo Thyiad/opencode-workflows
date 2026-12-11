@@ -68,6 +68,7 @@ opencode-workflows-init --apply    # 确认后真正写入，不会提交
    |---|---|
    | `commands/implement-plan.md`，`agents/implementer.md`、`reviewer.md` | `/implement-plan` 和 `run-milestones`：DeepSeek 实现，reviewer 只读审查 |
    | `commands/refine-plan.md`，`agents/plan-editor.md`、`plan-reviewer.md` | `/refine-plan` 和 `refine-plan`：评审、修改 plan |
+   | `agents/plan-arbiter.md`、`code-arbiter.md` | 可选的评审仲裁（配了 `PLAN_ARBITER` / `CODE_ARBITER` 才用）：对评审意见逐条取舍，见「评审仲裁」；仓库里没有这两个文件时自动用包里自带的 |
    | `workflows.json` | 仓库设置，见下一条 |
 
    所有角色的引擎与模型统一配置在本机的 `~/.opencode-workflows/config.env` 里（见下文「多引擎按角色路由」），仓库内的 agent 文件只负责定义角色职责、权限和必读文档，不再写死模型，也不再需要 `~/.config/opencode/review-model` 等分散文件。
@@ -243,7 +244,7 @@ OPENCODE_SERVER=http://127.0.0.1:4096
 
 ## 多引擎按角色路由（OpenCode + Antigravity CLI）
 
-所有 5 个角色（`PLAN_EDITOR`、`PLAN_REVIEWER`、`IMPLEMENTER`、`CODE_REVIEWER`、`FALLBACK_PROVIDER`）以及可选的安全评审（`SECURITY_GATE_PROVIDER`），统一通过 `~/.opencode-workflows/config.env` 一处配置 `<引擎>:<模型>`，仓库内不再写死模型：
+所有 5 个角色（`PLAN_EDITOR`、`PLAN_REVIEWER`、`IMPLEMENTER`、`CODE_REVIEWER`、`FALLBACK_PROVIDER`）、可选的两个评审仲裁（`PLAN_ARBITER`、`CODE_ARBITER`，不配就不启用，见「评审仲裁」）以及可选的安全评审（`SECURITY_GATE_PROVIDER`），统一通过 `~/.opencode-workflows/config.env` 一处配置 `<引擎>:<模型>`，仓库内不再写死模型：
 
 ```ini
 # agy 角色的默认模型（用 `agy models` 查看可用 ID）；单个角色也可写成 agy:<模型> 覆盖
@@ -257,6 +258,9 @@ PLAN_REVIEWER=agy:gemini-4-neon-high
 IMPLEMENTER=opencode:deepseek/deepseek-flash#high
 CODE_REVIEWER=agy:gemini-4-neon-high
 FALLBACK_PROVIDER=agy:claude-opus-5-5-high
+# 可选：评审仲裁（不写或写 off 就不启用），对 CHANGES_REQUESTED 的评审意见逐条取舍
+PLAN_ARBITER=agy:gemini-4-neon-high
+CODE_ARBITER=agy:gemini-4-neon-high
 # 可选：run-gated-stages 安全评审（默认 claude，也可设为 agy:<模型>）
 SECURITY_GATE_PROVIDER=agy:gemini-4-neon-xhigh
 
@@ -265,10 +269,38 @@ SECURITY_GATE_PROVIDER=agy:gemini-4-neon-xhigh
 # CODE_REVIEWER=opencode:glm/glm-5.4
 ```
 
-也可以通过环境变量（`OPENCODE_WORKFLOWS_PLAN_EDITOR`、`OPENCODE_WORKFLOWS_PLAN_REVIEWER`、`OPENCODE_WORKFLOWS_IMPLEMENTER`、`OPENCODE_WORKFLOWS_CODE_REVIEWER`、`OPENCODE_WORKFLOWS_SECURITY_GATE_PROVIDER`、`OPENCODE_WORKFLOWS_AGY_MODEL`、`OPENCODE_WORKFLOWS_AGY_EFFORT`）或命令行参数（`--plan-editor`、`--plan-reviewer`、`--implementer`、`--code-reviewer`、`--agy-model`、`--agy-effort`、`--review-rounds`、`--security-gate-provider`）临时覆盖，优先级始终是：命令行参数 > 环境变量 > `config.env` > 默认值。
+也可以通过环境变量（`OPENCODE_WORKFLOWS_PLAN_EDITOR`、`OPENCODE_WORKFLOWS_PLAN_REVIEWER`、`OPENCODE_WORKFLOWS_PLAN_ARBITER`、`OPENCODE_WORKFLOWS_IMPLEMENTER`、`OPENCODE_WORKFLOWS_CODE_REVIEWER`、`OPENCODE_WORKFLOWS_CODE_ARBITER`、`OPENCODE_WORKFLOWS_SECURITY_GATE_PROVIDER`、`OPENCODE_WORKFLOWS_AGY_MODEL`、`OPENCODE_WORKFLOWS_AGY_EFFORT`）或命令行参数（`--plan-editor`、`--plan-reviewer`、`--plan-arbiter`、`--implementer`、`--code-reviewer`、`--code-arbiter`、`--agy-model`、`--agy-effort`、`--review-rounds`、`--security-gate-provider`）临时覆盖，优先级始终是：命令行参数 > 环境变量 > `config.env` > 默认值。两个仲裁角色写 `off`（或 `none`）即可临时关闭，例如 `--code-arbiter off`。
 
 - **统一外置循环**：`refine-plan` 与 `run-milestones` 统一由驱动脚本控制外层「编写 ↔ 只读独立审查」循环——`refine-plan` 由脚本确定性执行 `--start`/`--check`/`--finish` 并保存评审原文，`run-milestones` 由脚本在独立审查 `APPROVED` 后写入 `STATUS` 再跑完整验收命令并提交。
-- **只读审查防篡改**：外置循环会在只读评审员（`plan-reviewer` / `code-reviewer`）运行前后核对工作区快照，防止评审员意外改动仓库文件。
+- **只读审查防篡改**：外置循环会在只读评审员（`plan-reviewer` / `code-reviewer`）和仲裁者（`plan-arbiter` / `code-arbiter`）运行前后核对工作区快照，防止它们意外改动仓库文件。
+
+### 评审仲裁
+
+评审员追求「查全」，容易把臆测的边缘情况、额外加固和个人偏好也当成阻塞问题，「审查 → 修改」就会没完没了。配上 `PLAN_ARBITER` / `CODE_ARBITER` 后，每轮评审给出 `CHANGES_REQUESTED` 时先交给一个只读的仲裁者「查准」，它从架构和合理性角度逐条取舍（建议用与评审员、implementer 都不同家的模型）：
+
+```text
+实现/修改 → 评审
+             ├─ APPROVED → 照旧（写 STATUS / 评审通过）
+             └─ CHANGES_REQUESTED → 仲裁（只读，自己核对代码或文档）
+                   ├─ 一条也不采纳 → 视为 APPROVED（最后一轮也一样放行）
+                   └─ 有采纳项 → 只把采纳项和「最小改法 / 不要做」交给 implementer / plan-editor
+下一轮评审会拿到之前的裁决：已驳回、降级、需人工决定的不许再提，除非拿出新的具体证据
+```
+
+| 裁决 | 含义 |
+|---|---|
+| 采纳 | 违反 plan 明确要求、正常使用或一次现实故障就能触发的 bug、有实际路径的安全或丢数据问题；同时规定最小改法，默认不许为此新增状态、配置项、抽象层或重试/锁机制 |
+| 降级 | 有道理但不阻塞，转为非阻塞建议 |
+| 驳回 | 臆测的边缘情况、需要两个以上独立故障、plan 没要求的加固、风格偏好、评审员说错了事实、重提已裁定的问题 |
+| 需人工决定 | 涉及已定的设计取舍或产品决定，或者 plan 本身有问题；不阻塞，记录下来交给人 |
+
+**硬底线**：plan 明确要求的功能或验收证据（如缺失的必需测试）、越权或泄露密钥、丢数据、验收命令不可用、与仓库或所覆盖需求矛盾——这些只能「采纳」或「需人工决定」，只有仲裁者核实评审说法不成立时才能驳回，并要写明怎么核实的。代码侧的最终验收命令照常由驱动脚本执行。
+
+- **代码侧**（`run-milestones`）：裁决原文在 `.milestone-logs/<里程碑>-round-<n>-arbiter.md`；每轮裁决追加到里程碑目录的 `ARBITRATION.md`，随里程碑一起提交，提交信息和 `run-milestones-auto` 的成功邮件里都会点名它，方便你事后抽查仲裁者有没有放水。
+- **plan 侧**（`refine-plan`）：裁决在记录目录的 `round-<n>-arbiter.md`，它代替评审原文决定这一轮的结论、阻塞问题和收敛判定：只有采纳项计入阻塞问题数，`[延续 R<k>-<m>]` 只在被采纳的问题之间算数——评审员反复重提已驳回的问题不会让运行被判不收敛，采纳的问题连续两轮没修好仍然会停。仲裁标为需人工决定的问题和评审员自己的一起进入「需人工决定」；`refine-report.md` 的「各轮评审」表写明「评审结论 → 仲裁结论」，并新增「评审仲裁（各轮裁决）」一节列出每条裁决和理由。
+- **失败处理**：仲裁者改动了文件或超时，整次运行按失败处理；调用失败或首行没有结论（重试一次仍然如此），这一轮退回到评审原文，和没配仲裁时一样。
+- **仓库里的 agent 文件**：优先用仓库自己的 `.opencode/agents/plan-arbiter.md` / `code-arbiter.md`；没有时用本包 `examples/.opencode/agents/` 里的版本，按提示词内联给引擎（OpenCode 此时用默认 agent，只读靠前后的工作区核对保证），所以老仓库不用重新 init 也能用。
+- 仲裁只用于统一外置循环；opencode 交互界面里的 `/implement-plan`、`/refine-plan` 子 agent 路径不变。
 
 注释要单独写一行：值后面的 `#` 不算注释，会被当成值的一部分。
 
