@@ -59,7 +59,7 @@ test('a Kimi round reports its own session ID; failures and cancellation come ba
   const never = await cliRound(async () => ({ started: false, error: '无法启动 claude' }), { prompt: 'p', nexts: NEXTS, timeoutMs: 1, logFile: '/l', create: { directory: '/r' } })
   assert.deepEqual([never.started, never.session, never.error], [false, null, '无法启动 claude'])
   const controller = new AbortController()
-  const cancelled = await cliRound(async ({ onChild }) => { onChild({ pid: -1 }); controller.abort(); return { started: true, sessionId: 's', decision } }, { prompt: 'p', nexts: NEXTS, timeoutMs: 1, logFile: '/l', create: { directory: '/r' }, signal: controller.signal })
+  const cancelled = await cliRound(async () => { controller.abort(); return { started: true, sessionId: 's', decision } }, { prompt: 'p', nexts: NEXTS, timeoutMs: 1, logFile: '/l', create: { directory: '/r' }, signal: controller.signal })
   assert.equal(cancelled.error, '已取消')
 })
 

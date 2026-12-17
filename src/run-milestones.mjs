@@ -1043,6 +1043,8 @@ const sleep = (ms, signal) => new Promise(done => {
 // (children get re-parented once their parent dies), then signal each process.
 // Resolves true once the root is gone, false when it still runs after every attempt.
 export async function killTree(rootPid, graceMs = 10_000, readTable = processTable) {
+  // We signal both pid and -pid. On Unix, 0 targets our group and -1 targets all accessible processes.
+  if (!Number.isInteger(rootPid) || rootPid <= 1) return false
   if (process.platform === 'win32') {
     // Windows has no Unix process groups. taskkill follows the child tree
     // before terminating its root, including detached child processes. It can

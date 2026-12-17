@@ -225,6 +225,17 @@ test('an unreadable process table is an error, never an empty table', {
   ])
 })
 
+test('killTree rejects unsafe targets before looking up processes or sending signals', async t => {
+  const { killTree } = await import('../src/run-milestones.mjs')
+  const kill = t.mock.method(process, 'kill', () => { throw new Error('signals disabled in this test') })
+  const readTable = t.mock.fn(() => [])
+  for (const pid of [-1, 0, 1, undefined]) {
+    assert.equal(await killTree(pid, 0, readTable), false)
+  }
+  assert.equal(readTable.mock.callCount(), 0)
+  assert.equal(kill.mock.callCount(), 0)
+})
+
 test('a process tree is still killed when the process table cannot be read', {
   skip: process.platform === 'win32',
 }, async () => {
