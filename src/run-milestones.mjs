@@ -454,7 +454,7 @@ export function resumeNote({ spec, changes, previousLog, review = false }) {
     lines.push(
       'Before writing code, review these changes against plan.md: keep what is correct, fix what is wrong, and implement only what is still missing. Do not start over or rewrite finished parts. If a listed change clearly belongs to no part of this plan, leave it untouched and mention it in your report.',
       '',
-      'Everything else is unchanged: validate, run the independent review, and write STATUS only as instructed above.',
+      'Validate your changes and leave the independent review and STATUS to the runner.',
       '',
     )
   }
@@ -529,7 +529,7 @@ export function externalImplementPrompt({ basePrompt, spec, round, maxReviewRoun
     '',
     '## External Review Handoff (managed by run-milestones)',
     '',
-    `- This run uses an external independent reviewer orchestrated by \`run-milestones\` (round ${round} of at most ${maxReviewRounds}).`,
+    `- These handoff rules override any earlier instructions about delegating review or writing STATUS. This run uses an external independent reviewer orchestrated by \`run-milestones\` (round ${round} of at most ${maxReviewRounds}).`,
     `- Do NOT invoke any \`reviewer\` subagent and do NOT write \`${spec}/STATUS\`.`,
     '- Complete the implementation (or fixes for this round), run impact-scoped validation (targeted tests / typecheck / build as needed), and then end your response cleanly.',
     '- After you exit, `run-milestones` automatically runs the independent code reviewer, feeds any blocking findings back to you on the next round, writes `STATUS` once approved, and executes every acceptance command before committing.',
@@ -724,13 +724,11 @@ export async function runMilestoneExternal({
   for (let round = 1; round <= maxRounds; round += 1) {
     if (!(round === 1 && resume.review)) {
       log(`\n→ 第 ${round}/${maxRounds} 轮实现${round > 1 ? '/修复' : ''}（${formatRole(roles.implementer)}）……\n`)
-      let prompt = externalImplementPrompt({
-        basePrompt: baseCommandPrompt + unattendedNote() + validationNote(),
+      const prompt = externalImplementPrompt({
+        basePrompt: baseCommandPrompt + (roles.implementer.provider === 'opencode' ? unattendedNote() : '') + validationNote()
+          + (round === 1 && resume.resuming ? resumeNote({ spec: target.spec, changes, previousLog }) : ''),
         spec: target.spec, round, maxReviewRounds: maxRounds, reviewFile: lastReviewFile, rulingFile: lastRulingFile,
       })
-      if (round === 1 && resume.resuming) {
-        prompt += resumeNote({ spec: target.spec, changes, previousLog, review: false })
-      }
       const implLog = join(logsDirPath, `${milestone.name}-round-${round}-implementer.log`)
       appendFileSync(logFile, `round ${round} implementer (${roles.implementer.provider}): ${implLog}\n`)
       const turn = await runTurn({
@@ -1357,7 +1355,7 @@ export function installInterruptHandler(afterStop = survivors => {
   const handler = async signal => {
     if (interrupting) process.exit(130)
     interrupting = true
-    process.stderr.write(`\n收到 ${signal}，正在结束 opencode 和它启动的全部进程……（再按一次 Ctrl+C 立即退出）\n`)
+    process.stderr.write(`\n收到 ${signal}，正在结束工作流启动的全部进程……（再按一次 Ctrl+C 立即退出）\n`)
     for (const end of runEnds) end.abort()
     await Promise.allSettled([...cancellers].map(cancel => cancel()))
     afterStop(await stopTrees([...runningRoots]))
@@ -1387,7 +1385,6 @@ function pushOrFail(repositories, committed, options) {
 
 async function main() {
   const options = parseArgs(process.argv.slice(2))
-  const opencode = process.env.OPENCODE_BIN || 'opencode'
   if (options.report) { printReport(); return }
 
   const branch = git(['rev-parse', '--abbrev-ref', 'HEAD']).trim()
@@ -1523,7 +1520,7 @@ async function main() {
     const header = commitHeader({ number: milestone.number, title, cross: target.cross, scope: targetConfig.commitScope })
     const arbitration = existsSync(join(target.cwd, target.spec, ARBITRATION_FILE))
       ? `\n审查意见经仲裁取舍，记录见 ${target.spec}/${ARBITRATION_FILE}。` : ''
-    const message = `${header}\n\n经 opencode 实现与审查工作流完成并通过验收命令。\nplan：${target.spec}/plan.md\n${timing}${arbitration}`
+    const message = `${header}\n\n经 run-milestones 实现与审查工作流完成并通过验收命令。\nplan：${target.spec}/plan.md\n${timing}${arbitration}`
     const refused = commitStaged(target.cwd, message)
     // STATUS stays APPROVED: running again re-runs the acceptance commands and commits.
     if (refused) finish('failed', `git commit 失败（${target.cwd}）：\n${refused}\n  改动已暂存，审查已通过；修好后重跑会重新验收再提交。`)

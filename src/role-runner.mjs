@@ -1,16 +1,16 @@
-// Per-role engine & model routing across opencode and agy (and claude/agy for
-// run-gated-stages' security gate).
+// Role engines: opencode (default), agy, dsh, codex. The security gate
+// has its own provider list (claude or agy).
 //
 // Each role is configured outside the repository (~/.opencode-workflows/config.env,
 // environment variables, or CLI flags) as `<provider>` or `<provider>:<model>`:
 //
-//   PLAN_EDITOR       opencode (default) | agy | <provider>:<model>
-//   PLAN_REVIEWER     opencode (default) | agy | <provider>:<model>
-//   IMPLEMENTER       opencode (default) | agy | <provider>:<model>
-//   CODE_REVIEWER     opencode (default) | agy | <provider>:<model>
+//   PLAN_EDITOR       <provider>[:<model>]
+//   PLAN_REVIEWER     <provider>[:<model>]
+//   IMPLEMENTER       <provider>[:<model>]
+//   CODE_REVIEWER     <provider>[:<model>]
 //   SECURITY_GATE_PROVIDER  claude (default) | agy | <provider>:<model>
-//   PLAN_ARBITER      optional (unset/off = disabled) | agy | <provider>:<model>
-//   CODE_ARBITER      optional (unset/off = disabled) | agy | <provider>:<model>
+//   PLAN_ARBITER      optional (unset/off = disabled) | <provider>[:<model>]
+//   CODE_ARBITER      optional (unset/off = disabled) | <provider>[:<model>]
 //   AGY_MODEL         default model for any `agy` role that omits `:model`
 //   AGY_EFFORT        optional `--effort` override for `agy` roles
 //
@@ -19,13 +19,14 @@
 // declared in `~/.opencode-workflows/config.env` (never reading per-repo model
 // overrides or ~/.config/opencode/*-model files).
 import { spawn, spawnSync } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkAgy, runAgy, validateAgyEffort } from './agy.mjs'
 import { formatDuration, killTree, MIN_OPENCODE_VERSION, opencodeVersionSupported, splitFrontmatter, windowsShellCommand } from './run-milestones.mjs'
 
-export const ROLE_PROVIDERS = ['opencode', 'agy']
+export const ROLE_PROVIDERS = ['opencode', 'agy', 'dsh', 'codex']
 export const SECURITY_GATE_PROVIDERS = ['claude', 'agy']
 
 export const ROLE_ENV = {
@@ -67,6 +68,14 @@ export function parseRoleSpec(raw, { allowed = ROLE_PROVIDERS, defaultProvider =
   const model = colon < 0 ? null : value.slice(colon + 1).trim()
   if (colon >= 0 && !model) {
     throw new Error(`${source} 冒号后面缺少模型名（收到：${raw}）`)
+  }
+  if ((provider === 'dsh' || provider === 'codex') && model?.includes('#')) {
+    const [name, effort, extra] = model.split('#')
+    const efforts = provider === 'dsh' ? ['off', 'low', 'high', 'max'] : ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
+    if (!name.trim() || extra !== undefined || !efforts.includes(effort)) {
+      throw new Error(`${source} 应写成 ${provider}:<模型>#<推理强度>，强度可选 ${efforts.join('、')}（收到：${raw}）`)
+    }
+    return { provider, model: name.trim(), effort, explicit: true, source }
   }
   return { provider, model, explicit: true, source }
 }
@@ -140,7 +149,7 @@ export function roleSettings({ flags = {}, env = process.env, user = {} } = {}) 
         effort: agyEffort,
       }
     }
-    return { ...parsed, effort: null }
+    return { effort: null, ...parsed }
   }
 
   // Optional roles: null when nothing is configured or the value switches it off.
@@ -182,26 +191,22 @@ export function arbiterAgent(cwd, name, { bundledDir = BUNDLED_AGENTS_DIR } = {}
 }
 
 export function roleModelId(role) {
-  return `${role.provider}:${role.model ?? 'default'}`
+  const suffix = role.provider !== 'agy' && role.effort ? `#${role.effort}` : ''
+  return `${role.provider}:${role.model ?? 'default'}${suffix}`
 }
 
 export function formatRole(role) {
-  if (role.provider === 'agy') {
-    const model = role.model ? `${role.model}${role.effort ? ` (${role.effort})` : ''}` : '默认模型'
-    return `agy（${model}）`
-  }
-  return `opencode（${role.model ?? '未配置模型'}）`
+  if (role.provider === 'opencode') return `opencode（${role.model ?? '未配置模型'}）`
+  const model = role.model ? `${role.model}${role.effort ? ` (${role.effort})` : ''}` : '默认模型'
+  return `${role.provider}（${model}）`
 }
 
-// Validate that every role about to run has a concrete model (for `opencode`,
-// an explicit `opencode:<provider/model>` is required so all model config lives
-// in `~/.opencode-workflows/config.env`; `agy` may omit `:model` to use AGY_MODEL
-// or the CLI's default).
+// OpenCode needs an explicit model. The other CLIs can use their defaults.
 export function requireRoleModels(entries) {
   const problems = []
   for (const [key, role] of entries) {
     if (role.provider === 'opencode' && !role.model) {
-      problems.push(`缺少 ${key} 的模型配置：请在 ~/.opencode-workflows/config.env 里写成 ${key}=opencode:<provider/model>（例如 opencode:deepseek/deepseek-flash#high），或改用 agy:<模型>`)
+      problems.push(`缺少 ${key} 的模型配置：请在 ~/.opencode-workflows/config.env 里写成 ${key}=opencode:<provider/model>（例如 opencode:deepseek/deepseek-flash#high），或改用 agy、dsh、codex`)
     }
   }
   return problems
@@ -219,15 +224,31 @@ export function checkOpenCodeBin({ env = process.env, platform = process.platfor
   return null
 }
 
-export function checkRoleEngines(roles, { checkOpencode = checkOpenCodeBin, checkAgyImpl = checkAgy } = {}) {
-  const providers = new Set(roles.map(role => role.provider))
+function harnessBin(provider, env) {
+  if (provider === 'codex') return env.CODEX_BIN || 'codex'
+  if (env.DSH_BIN) return env.DSH_BIN
+  const bundled = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
+  if (process.platform === 'darwin' && existsSync(bundled) &&
+      !env.PATH?.split(delimiter).some(dir => existsSync(join(dir, 'dsh')))) return bundled
+  return 'dsh'
+}
+
+function checkHarness(provider, env) {
+  const bin = harnessBin(provider, env)
+  const windows = process.platform === 'win32'
+  const args = ['--version']
+  const result = spawnSync(windows ? windowsShellCommand(bin, args) : bin, windows ? [] : args, {
+    env, shell: windows, windowsHide: true, timeout: 30_000,
+  })
+  if (result.status !== 0) return `无法运行 ${bin} --version，请安装 ${provider === 'dsh' ? 'DeepSeek Harness' : 'Codex CLI'}，或用 ${provider.toUpperCase()}_BIN 指定路径。`
+  return null
+}
+
+export function checkRoleEngines(roles, { checkOpencode = checkOpenCodeBin, checkAgyImpl = checkAgy, env = process.env } = {}) {
   const problems = []
-  if (providers.has('opencode')) {
-    const problem = checkOpencode()
-    if (problem) problems.push(problem)
-  }
-  if (providers.has('agy')) {
-    const problem = checkAgyImpl()
+  for (const provider of new Set(roles.map(role => role.provider))) {
+    const problem = provider === 'opencode' ? checkOpencode()
+      : provider === 'agy' ? checkAgyImpl() : checkHarness(provider, env)
     if (problem) problems.push(problem)
   }
   return problems
@@ -241,7 +262,7 @@ export function readAgentInstructions(agentFile) {
   return body.trim()
 }
 
-export function composeAgyRolePrompt({ agentFile = null, roleLabel = null, readOnly = false, prompt }) {
+export function composeRolePrompt({ agentFile = null, roleLabel = null, readOnly = false, prompt }) {
   const sections = []
   const instructions = readAgentInstructions(agentFile)
   if (instructions) {
@@ -260,23 +281,15 @@ export function composeAgyRolePrompt({ agentFile = null, roleLabel = null, readO
   return sections.join('\n\n---\n\n')
 }
 
-// Run one OpenCode CLI turn and capture its stdout text (so the driver can save
-// review output or inspect it) while streaming progress to the console and log.
-export function runOpenCodeTurn({
-  agentName, model, prompt, cwd, logFile, timeoutMs, title,
-  env = process.env, platform = process.platform, onChild = () => {},
-}) {
-  const opencode = env.OPENCODE_BIN || 'opencode'
-  const args = [
-    'run', '--standalone',
-    ...(agentName ? ['--agent', agentName] : []),
-    ...(model ? ['--model', model] : []),
-    ...(title ? ['--title', title] : []),
-  ]
+export { composeRolePrompt as composeAgyRolePrompt }
+
+// All three CLIs take the prompt on stdin and write the final answer to
+// stdout. Diagnostics go to the log, never into a review verdict.
+function runCliTurn({ provider, bin, args, prompt, cwd, logFile, timeoutMs, env, platform = process.platform, onChild }) {
   mkdirSync(dirname(logFile), { recursive: true })
-  writeFileSync(logFile, `# opencode ${args.join(' ')}\n\n## Prompt\n\n${prompt}\n\n## output\n\n`)
-  process.stdout.write(`OpenCode 日志：${logFile}（最长 ${formatDuration(timeoutMs)}）\n`)
-  const command = platform === 'win32' ? windowsShellCommand(opencode, args) : opencode
+  writeFileSync(logFile, `# ${provider} ${args.join(' ')}\n\n## Prompt\n\n${prompt}\n\n## output\n\n`)
+  process.stdout.write(`${provider === 'opencode' ? 'OpenCode' : provider} 日志：${logFile}（最长 ${formatDuration(timeoutMs)}）\n`)
+  const command = platform === 'win32' ? windowsShellCommand(bin, args) : bin
   const spawnArgs = platform === 'win32' ? [] : args
   return new Promise(resolvePromise => {
     let stdout = ''
@@ -295,21 +308,67 @@ export function runOpenCodeTurn({
     child.stderr.setEncoding('utf8')
     child.stderr.on('data', chunk => { process.stderr.write(chunk); appendFileSync(logFile, chunk) })
     child.on('close', code => {
-      if (timedOut) return finish({ code: code ?? 1, output: stdout, error: `opencode 超过 ${formatDuration(timeoutMs)} 没有结束，已终止` })
-      finish({ code: code ?? 1, output: stdout, error: code === 0 ? null : `opencode 以退出码 ${code} 结束` })
+      if (timedOut) return finish({ code: code ?? 1, output: stdout, error: `${provider} 超过 ${formatDuration(timeoutMs)} 没有结束，已终止` })
+      finish({ code: code ?? 1, output: stdout, error: code === 0 ? null : `${provider} 以退出码 ${code} 结束` })
     })
-    child.on('error', error => finish({ code: 1, output: stdout, error: `无法启动 opencode（${opencode}）：${error.message}` }))
+    child.on('error', error => finish({ code: 1, output: stdout, error: `无法启动 ${provider}（${bin}）：${error.message}` }))
   })
+}
+
+export function runOpenCodeTurn({ agentName, model, title, env = process.env, onChild = () => {}, ...turn }) {
+  const args = [
+    'run', '--standalone',
+    ...(agentName ? ['--agent', agentName] : []),
+    ...(model ? ['--model', model] : []),
+    ...(title ? ['--title', title] : []),
+  ]
+  return runCliTurn({ ...turn, provider: 'opencode', bin: env.OPENCODE_BIN || 'opencode', args, env, onChild })
+}
+
+async function runHarnessTurn({ role, readOnly, env, ...turn }) {
+  const { provider, model, effort } = role
+  const bin = harnessBin(provider, env)
+  const sandbox = readOnly ? 'read-only' : 'workspace-write'
+  if (provider === 'codex') {
+    const args = [
+      'exec', '--sandbox', sandbox, '-c', 'approval_policy=never',
+      ...(model ? ['--model', model] : []),
+      ...(effort ? ['-c', `model_reasoning_effort=${effort}`] : []),
+      '-',
+    ]
+    return runCliTurn({ ...turn, provider, bin, args, env })
+  }
+
+  // Headless disables the desktop credential store by default. Let dsh read
+  // its own saved API key without putting secrets in the patch or the log.
+  const patch = [{ id: 'credentials', disabled: false }]
+  if (model) {
+    patch.push({ id: 'agent-default-model', config: {
+      provider: 'deepseek-official', model, ...(effort ? { reasoningEffort: effort } : {}),
+    } })
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'workflows-dsh-'))
+  try {
+    const file = join(dir, 'role.yml')
+    writeFileSync(file, JSON.stringify(patch))
+    const args = ['headless', '--patch', file, '--permission-mode', sandbox, '--approval-policy', 'never', '-']
+    return await runCliTurn({ ...turn, provider, bin, args, env })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 // Unified single-turn runner for external loops in refine-plan and run-milestones.
 // Resolves { code, timedOut, output, error, sessionId?, logFile }.
 export async function runRoleTurn({
   role, agentName = null, agentFile = null, roleLabel = null, inline = false,
-  readOnly = false, prompt, cwd, logFile, timeoutMs, title = null, addDirs = [], onChild = () => {},
+  readOnly = false, prompt, cwd, logFile, timeoutMs, title = null, addDirs = [], onChild = () => {}, env = process.env,
 }) {
+  const fullPrompt = role.provider === 'opencode' && !inline ? prompt : composeRolePrompt({ agentFile, roleLabel, readOnly, prompt })
+  if (role.provider === 'codex' || role.provider === 'dsh') {
+    return runHarnessTurn({ role, readOnly, prompt: fullPrompt, cwd, logFile, timeoutMs, onChild, env })
+  }
   if (role.provider === 'agy') {
-    const fullPrompt = composeAgyRolePrompt({ agentFile, roleLabel, readOnly, prompt })
     const result = await runAgy({
       prompt: fullPrompt,
       model: role.model,
@@ -334,7 +393,7 @@ export async function runRoleTurn({
   // agent runs with the role instructions in its prompt.
   return runOpenCodeTurn({
     agentName: inline ? null : agentName, model: role.model,
-    prompt: inline ? composeAgyRolePrompt({ agentFile, roleLabel, readOnly, prompt }) : prompt,
+    prompt: fullPrompt, env,
     cwd, logFile, timeoutMs, title, onChild,
   })
 }

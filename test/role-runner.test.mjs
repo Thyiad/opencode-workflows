@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import test from 'node:test'
 import {
-  checkRoleEngines, composeAgyRolePrompt, formatRole, opencodeConfigModels,
-  parseRoleSpec, requireRoleModels, roleModelId, roleSettings,
+  checkRoleEngines, composeRolePrompt, formatRole, opencodeConfigModels,
+  parseRoleSpec, requireRoleModels, roleModelId, roleSettings, runRoleTurn,
 } from '../src/role-runner.mjs'
 
 test('parseRoleSpec parses provider, provider:model (preserving colons in model IDs), and rejects invalid values', () => {
@@ -17,7 +20,7 @@ test('parseRoleSpec parses provider, provider:model (preserving colons in model 
     { provider: 'opencode', model: 'openrouter/glm-5.4:free', explicit: true, source: 'config.env' },
   )
   assert.throws(() => parseRoleSpec('agy:', { source: 'PLAN_EDITOR' }), /冒号后面缺少模型名/u)
-  assert.throws(() => parseRoleSpec('codex', { source: 'PLAN_EDITOR' }), /只能是 opencode、agy/u)
+  assert.throws(() => parseRoleSpec('unknown', { source: 'PLAN_EDITOR' }), /只能是 opencode、agy、dsh、codex/u)
 })
 
 test('roleSettings enforces flags > env > config.env > defaults and inherits AGY_MODEL / AGY_EFFORT', () => {
@@ -129,8 +132,84 @@ test('opencodeConfigModels falls back to OPENCODE_CONFIG_CONTENT for sandbox run
   assert.deepEqual(opencodeConfigModels({ OPENCODE_CONFIG_CONTENT: JSON.stringify({ agents: { reviewer: { model: '{file:~/.config/opencode/review-model}' } } }) }), {})
 })
 
-test('composeAgyRolePrompt includes read-only enforcement when requested', () => {
-  const prompt = composeAgyRolePrompt({ roleLabel: 'code-reviewer', readOnly: true, prompt: 'Review M12.' })
+test('composeRolePrompt includes read-only enforcement when requested', () => {
+  const prompt = composeRolePrompt({ roleLabel: 'code-reviewer', readOnly: true, prompt: 'Review M12.' })
   assert.match(prompt, /Read-Only Enforcement/u)
   assert.match(prompt, /Review M12\./u)
+})
+
+test('native role specs separate effort, preserve report IDs and leave the security gate unchanged', () => {
+  const roles = roleSettings({
+    flags: { planArbiter: 'codex:gpt-6.3-astra#xhigh' },
+    env: { OPENCODE_WORKFLOWS_PLAN_EDITOR: 'dsh:deepseek-flash#high' },
+    user: { CODE_ARBITER: 'dsh:deepseek-v4-pro', CODE_REVIEWER: 'codex', AGY_EFFORT: 'low' },
+  })
+  assert.equal(roles.planEditor.model, 'deepseek-flash')
+  assert.equal(roles.planEditor.effort, 'high')
+  assert.equal(roleModelId(roles.planEditor), 'dsh:deepseek-flash#high')
+  assert.equal(roleModelId(roles.planArbiter), 'codex:gpt-6.3-astra#xhigh')
+  assert.equal(formatRole(roles.planArbiter), 'codex（gpt-6.3-astra (xhigh)）')
+  assert.equal(roles.codeArbiter.effort, null)
+  assert.equal(formatRole(roles.codeReviewer), 'codex（默认模型）')
+  for (const bad of ['dsh:deepseek-flash#xhigh', 'codex:#high', 'codex:gpt#', 'dsh:flash#low#high']) {
+    assert.throws(() => roleSettings({ env: {}, user: { PLAN_EDITOR: bad } }), /PLAN_EDITOR.*推理强度/u)
+  }
+  assert.throws(() => roleSettings({ env: {}, user: { SECURITY_GATE_PROVIDER: 'codex' } }), /只能是 claude、agy/u)
+})
+
+test('dsh and codex run the role prompt on stdin, isolate diagnostics and enforce the requested sandbox', async t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'role harness-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const script = join(cwd, 'cli.cjs')
+  writeFileSync(script, `#!${process.execPath}
+const fs = require('node:fs')
+const args = process.argv.slice(2)
+if (args[0] === '--version') process.exit(0)
+const patch = args.includes('--patch') ? JSON.parse(fs.readFileSync(args[args.indexOf('--patch') + 1], 'utf8')) : null
+const prompt = fs.readFileSync(0, 'utf8')
+fs.writeFileSync('call.json', JSON.stringify({ args, patch, prompt }))
+console.error('diagnostic')
+console.log('APPROVED')
+process.exitCode = Number(process.env.FAKE_EXIT || 0)
+`, { mode: 0o755 })
+  const bin = process.platform === 'win32' ? join(cwd, 'cli.cmd') : script
+  if (process.platform === 'win32') writeFileSync(bin, `@"${process.execPath}" "${script}" %*\r\n`)
+  const env = { ...process.env, DSH_BIN: bin, CODEX_BIN: bin, OPENCODE_BIN: join(cwd, 'absent') }
+  const agentFile = join(cwd, 'agent.md')
+  writeFileSync(agentFile, '---\nmode: primary\n---\nFollow the plan.\n')
+  const roles = roleSettings({ env: {}, user: { IMPLEMENTER: 'dsh:deepseek-flash#high', CODE_REVIEWER: 'codex:gpt-6.3-astra#high' } })
+  assert.deepEqual(checkRoleEngines([roles.implementer, roles.codeReviewer], { env }), [])
+  assert.match(checkRoleEngines([roles.implementer], { env: { ...env, DSH_BIN: env.OPENCODE_BIN } })[0], /DSH_BIN/u)
+  for (const role of [roles.implementer, roles.codeReviewer]) {
+    for (const readOnly of [true, false]) {
+      const logFile = join(cwd, 'turn.log')
+      const sandbox = readOnly ? 'read-only' : 'workspace-write'
+      const result = await runRoleTurn({
+        role, agentFile, readOnly, cwd, logFile, timeoutMs: 5000, env, addDirs: [cwd], prompt: 'Use 100%\n"quoted" 中文',
+      })
+      assert.equal(result.error, null)
+      assert.equal(result.output.trim(), 'APPROVED')
+      assert.match(readFileSync(logFile, 'utf8'), /diagnostic/u)
+      const { args, patch, prompt } = JSON.parse(readFileSync(join(cwd, 'call.json'), 'utf8'))
+      assert.match(prompt, /Follow the plan\./u)
+      assert.doesNotMatch(prompt, /mode: primary/u)
+      assert.ok(prompt.endsWith('Use 100%\n"quoted" 中文'))
+      assert.equal(prompt.includes('Read-Only Enforcement'), readOnly)
+      if (role.provider === 'dsh') {
+        assert.deepEqual(args, ['headless', '--patch', args[2], '--permission-mode', sandbox, '--approval-policy', 'never', '-'])
+        assert.equal(existsSync(args[2]), false)
+        assert.deepEqual(patch, [
+          { id: 'credentials', disabled: false },
+          { id: 'agent-default-model', config: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' } },
+        ])
+      } else {
+        assert.deepEqual(args, ['exec', '--sandbox', sandbox, '-c', 'approval_policy=never', '--model', 'gpt-6.3-astra', '-c', 'model_reasoning_effort=high', '-'])
+      }
+    }
+  }
+  const failed = await runRoleTurn({
+    role: roles.implementer, env: { ...env, FAKE_EXIT: '7' }, cwd, logFile: join(cwd, 'error.log'), timeoutMs: 5000, prompt: 'Fail',
+  })
+  assert.match(failed.error, /dsh 以退出码 7/u)
+  assert.equal(existsSync(JSON.parse(readFileSync(join(cwd, 'call.json'), 'utf8')).args[2]), false)
 })

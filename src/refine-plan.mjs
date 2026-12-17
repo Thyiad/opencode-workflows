@@ -158,12 +158,12 @@ const USAGE = `用法：refine-plan <规格目录> [选项]
   --max-growth <百分比>         范围内的每份文档自上次通过（或上次 --fresh）以来最多增长多少（还要至少多 1 KB 才算），默认 ${DEFAULT_MAX_GROWTH}；0 = 不限
   --fresh                       plan 已经重新设计或拆分：之前的评审记录不再计入「是否收敛」的判断
   --also <文件>[,<文件>]        另外允许修改的文档（相对 plan 所在仓库），可重复；默认只改 plan.md
-  --agent-timeout-hours <n>     opencode 运行的超时，默认 6
+  --agent-timeout-hours <n>     每次角色运行的超时，默认 6
   --stall-minutes <n>           看门狗：多少分钟没有进展算卡住，默认 10
   --stall-cpu-seconds <n>       看门狗：这段时间内 CPU 增长低于多少秒算没有进展，默认 10
   --config <文件>               用户配置（邮件、兜底和角色引擎），默认 ~/.opencode-workflows/config.env；旧名 --notify-config 仍可用
-  --plan-editor <引擎[:模型]>   plan-editor 引擎：opencode（默认）或 agy（如 agy:gemini-4-neon-high）；平时写在 config.env 的 PLAN_EDITOR
-  --plan-reviewer <引擎[:模型]> plan-reviewer 引擎：opencode（默认）或 agy（如 agy:gemini-4-neon-xhigh）；平时写在 config.env 的 PLAN_REVIEWER
+  --plan-editor <引擎[:模型]>   plan-editor 引擎：opencode（默认）、agy、dsh 或 codex（如 dsh:deepseek-flash#high）；平时写在 config.env 的 PLAN_EDITOR
+  --plan-reviewer <引擎[:模型]> plan-reviewer 引擎：opencode（默认）、agy、dsh 或 codex（如 codex:gpt-6.3-astra#high）；平时写在 config.env 的 PLAN_REVIEWER
   --plan-arbiter <引擎[:模型]>  评审仲裁：评审给出 CHANGES_REQUESTED 后逐条取舍，只把采纳的问题交给 plan-editor，一条不采纳即通过；
                                 默认不启用，平时写在 config.env 的 PLAN_ARBITER；off 临时关闭
   --agy-model <模型>            agy 角色未写 :模型 时的默认模型（config.env 的 AGY_MODEL）
@@ -1502,8 +1502,7 @@ export function externalPlanReportPrompt({ spec, documents, runDirRel, rounds, r
 
 // External multi-engine plan refine loop: this script runs startRun / checkRound /
 // finishRun itself and dispatches each reviewer/editor turn to its configured
-// engine (`agy` or `opencode`). Used whenever either role is non-opencode or
-// carries an explicit `:model` override.
+// engine.
 export async function refineExternal({ options, prepared, runTurn = runRoleTurn, log = text => process.stdout.write(text), now = () => new Date() }) {
   const { repo, spec, shown, documents, editor, models, roles, title } = prepared
   log(`${scopeLines(options, prepared).join('\n')}\n`)

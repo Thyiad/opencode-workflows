@@ -1,11 +1,11 @@
 # opencode-workflows
 
-让 opencode 无人值守地完成「完善 plan → 按 plan 实现 → 审查 → 验收 → 提交」的一组命令。装成全局命令后，在任何接入了这套流程的仓库里都能用：命令总是作用于**当前目录所在的 git 仓库**。
+让 OpenCode、DeepSeek Harness、Codex CLI 和 Antigravity CLI 按角色分工，无人值守地完成「完善 plan → 按 plan 实现 → 审查 → 验收 → 提交」的一组命令。装成全局命令后，在任何接入了这套流程的仓库里都能用：命令总是作用于**当前目录所在的 git 仓库**。
 
 | 命令 | 做什么 |
 |---|---|
-| `refine-plan` | 让 opencode 的 `/refine-plan` 自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先交给兜底会话处理，再发邮件 |
-| `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：opencode 实现 → 独立审查 → 统一执行完整验收 → 提交 |
+| `refine-plan` | 按角色配置自动评审、修改一份 plan，守住改动范围和轮次，生成修改记录 `refine-report.md`；需要你处理时先交给兜底会话处理，再发邮件 |
+| `run-milestones` | 按编号逐个跑 `specs/NN-*/plan.md`：实现 → 独立审查 → 统一执行完整验收 → 提交 |
 | `run-milestones-auto` | 包一层 `run-milestones`：跑完发邮件，失败时先让兜底会话无人值守地分析修复 |
 | `refine-and-run` | 从初版 plan 到提交的代码：先用 `refine-plan` 评审选中的全部 plan 并提交，全部通过后再 `run-milestones-auto`；有 plan 需要你就不写代码 |
 | `auto-milestones` | 一个接一个推进里程碑：没有现成 plan 时让 AI 会话读设计文档起草下一个，检查、提交后跑 `refine-and-run --autopilot`，再做下一个；碰到要等别人或要你决定的就停下发邮件 |
@@ -19,7 +19,7 @@
 
 ## 安装成全局命令
 
-需要 Node.js 24 或更高，以及 git、[opencode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的失败兜底默认用你已经在用的 OpenCode 后台服务（通常是 OpenCode 桌面端运行的那个，2.1.4 或更高），也可以改用 Claude Code 或 Kimi Code，见下文「兜底会话」；连不上时照常运行，只是不自动处理。`run-gated-stages` 的安全评审仍然需要 Claude Code（2.1.259 或更高，已登录）。
+需要 Node.js 24 或更高、git 和所选角色对应的 CLI。选择 `opencode` 的角色需要 [OpenCode](https://opencode.ai) v2（2.0.18 或更高）。`refine-plan`、`run-milestones-auto`、`refine-and-run` 的失败兜底默认用你已经在用的 OpenCode 后台服务（通常是 OpenCode 桌面端运行的那个，2.1.4 或更高），也可以改用 Claude Code 或 Kimi Code，见下文「兜底会话」；连不上时照常运行，只是不自动处理。`run-gated-stages` 的安全评审仍然需要 Claude Code（2.1.259 或更高，已登录）。
 
 ```bash
 git clone git@github.com:Thyiad/opencode-workflows.git
@@ -242,9 +242,23 @@ FALLBACK_AGENT=build
 OPENCODE_SERVER=http://127.0.0.1:4096
 ```
 
-## 多引擎按角色路由（OpenCode + Antigravity CLI）
+## 多引擎按角色路由
 
-所有 5 个角色（`PLAN_EDITOR`、`PLAN_REVIEWER`、`IMPLEMENTER`、`CODE_REVIEWER`、`FALLBACK_PROVIDER`）、可选的两个评审仲裁（`PLAN_ARBITER`、`CODE_ARBITER`，不配就不启用，见「评审仲裁」）以及可选的安全评审（`SECURITY_GATE_PROVIDER`），统一通过 `~/.opencode-workflows/config.env` 一处配置 `<引擎>:<模型>`，仓库内不再写死模型：
+在 `~/.opencode-workflows/config.env` 里配置编写、评审和可选的仲裁角色。每个角色可以独立选择 `opencode`、`agy`、`dsh` 或 `codex`。兜底会话和安全评审有各自的引擎列表，不受这些角色设置影响。
+
+```ini
+# 用 DeepSeek Harness 编写，用已登录 ChatGPT 的 Codex CLI 评审
+PLAN_EDITOR=dsh:deepseek-flash#high
+IMPLEMENTER=dsh:deepseek-flash#high
+PLAN_REVIEWER=codex:gpt-6.3-astra#high
+CODE_REVIEWER=codex:gpt-6.3-astra#high
+```
+
+- [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/cli-help.zh.md) 通过 `dsh headless` 运行。上例使用官方 API，优先读取 Harness 已保存的 API Key，也支持 `DEEPSEEK_API_KEY`。模型和推理强度（`off/low/high/max`）通过单次运行的临时配置传入。macOS 在 PATH 中找不到 `dsh` 时会查找 `/Applications/DeepSeek Harness.app` 内置的 CLI。
+- [Codex CLI](https://developers.openai.com/codex/noninteractive/) 通过 `codex exec` 运行，沿用 CLI 登录。用 `codex login status` 检查登录方式。模型名直接写 `gpt-6.3-astra`，可选的 `#high` 会作为 `model_reasoning_effort` 传入。
+- 可通过环境变量 `DSH_BIN`、`CODEX_BIN` 指定命令路径。只写 `dsh` 或 `codex` 时使用对应 CLI 的默认模型。两者读取仓库 `.opencode/agents/*.md` 的指令正文，编写用 `workspace-write`，评审、仲裁和生成报告用 `read-only`，需要人工批准的操作不会自动放行。
+
+也可以继续使用 OpenCode 和 Antigravity CLI，或按角色混用各引擎。
 
 ```ini
 # agy 角色的默认模型（用 `agy models` 查看可用 ID）；单个角色也可写成 agy:<模型> 覆盖
@@ -306,7 +320,7 @@ SECURITY_GATE_PROVIDER=agy:gemini-4-neon-xhigh
 
 不管谁兜底，规则都一样：只改允许的文件，不提交、不推送，不运行本工具的命令；轮次结束后由脚本检查范围外的改动和 HEAD（有提交就停下），修复后照旧重新评审、验收，由驱动脚本提交推送。区别在于：OpenCode 会话的权限由服务强制执行（改不了范围外的文件，跑不了 `git commit` 等），Claude 和 Kimi 只靠提示词和脚本事后的检查。启动时终端里打印用的是谁、从哪里定的。
 
-下面几节讲 OpenCode 兜底的细节。主流程不变：implementer、reviewer、plan-editor 等各自使用 OpenCode 为该 agent 配置的模型，在 `opencode run --standalone` 的私有进程里跑，看门狗、超时和进程树清理照旧有效。只有兜底会话放在共享服务上，它拿到的是原任务的上下文（失败信息、日志路径、git 状态），不是把原来的会话搬过去。
+下面几节讲 OpenCode 兜底的细节。主流程中选择 `opencode` 的角色在 `opencode run --standalone` 的私有进程里跑，看门狗、超时和进程树清理照旧有效。只有兜底会话放在共享服务上，它拿到的是原任务的上下文（失败信息、日志路径、git 状态），不是把原来的会话搬过去。
 
 ### 用哪个服务
 
