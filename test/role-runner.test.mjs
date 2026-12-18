@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import {
-  checkRoleEngines, composeRolePrompt, formatRole, opencodeConfigModels,
+  checkRoleEngines, composeRolePrompt, formatRole, harnessEnv, opencodeConfigModels,
   parseRoleSpec, requireRoleModels, roleModelId, roleSettings, runRoleTurn,
 } from '../src/role-runner.mjs'
 
@@ -157,6 +158,47 @@ test('native role specs separate effort, preserve report IDs and leave the secur
   assert.throws(() => roleSettings({ env: {}, user: { SECURITY_GATE_PROVIDER: 'codex' } }), /只能是 claude、agy/u)
 })
 
+test('Windows harnesses isolate only their own settings and honor explicit test isolation', () => {
+  const env = Object.freeze({ Codex_Windows_Registered_Core: '1', CODEX_HOME: 'home', CODEX_BIN: 'custom', Node_Options: '--no-warnings' })
+  assert.deepEqual(harnessEnv('codex', env, 'win32'), { CODEX_HOME: 'home', CODEX_BIN: 'custom', Node_Options: '--no-warnings' })
+  assert.deepEqual(harnessEnv('dsh', env, 'win32'), { ...env, Node_Options: '--no-warnings --experimental-test-isolation=none' })
+  for (const options of ['--test-isolation=process', '--experimental-test-isolation process', '--no-warnings "--test-isolation=none"']) {
+    assert.deepEqual(harnessEnv('dsh', { NODE_OPTIONS: options }, 'win32'), { NODE_OPTIONS: options })
+  }
+  for (const provider of ['dsh', 'codex']) assert.deepEqual(harnessEnv(provider, env, 'linux'), env)
+  assert.deepEqual(harnessEnv('opencode', env, 'win32'), env)
+})
+
+test('Windows dsh default runs node --test without spawning workers and preserves assertion failures', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh-test-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const file = join(cwd, 'example.test.mjs')
+  const env = harnessEnv('dsh', { ...process.env, NODE_OPTIONS: '' }, 'win32')
+  const run = () => spawnSync(process.execPath, ['--permission', '--allow-fs-read=*', '--test', file], {
+    cwd, env, encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  })
+  writeFileSync(file, "import test from 'node:test'\ntest('in process', () => console.log('CHECK_RAN'))\n")
+  const passed = run()
+  assert.equal(passed.status, 0, passed.stderr || passed.stdout)
+  assert.match(passed.stdout, /CHECK_RAN/u)
+  writeFileSync(file, "import test from 'node:test'\ntest('fails', () => { throw new Error('CHECK_FAILED') })\n")
+  const failed = run()
+  assert.equal(failed.status, 1)
+  assert.match(failed.stdout, /CHECK_FAILED/u)
+})
+
+test('Windows dsh preflight resolves a PATH launcher relative to its install directory', { skip: process.platform !== 'win32' }, t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'dsh path-'))
+  t.after(() => rmSync(cwd, { recursive: true, force: true }))
+  const bin = join(cwd, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'dsh.cmd'), '@if not exist "%~dp0installed" exit /b 1\r\n@exit /b 0\r\n')
+  writeFileSync(join(bin, 'installed'), '')
+  const env = { ...process.env, DSH_BIN: '', Path: bin }
+  delete env.PATH
+  assert.deepEqual(checkRoleEngines([{ provider: 'dsh' }], { env }), [])
+})
+
 test('dsh and codex run the role prompt on stdin, isolate diagnostics and enforce the requested sandbox', async t => {
   const cwd = mkdtempSync(join(tmpdir(), 'role harness-'))
   t.after(() => rmSync(cwd, { recursive: true, force: true }))
@@ -167,14 +209,16 @@ const args = process.argv.slice(2)
 if (args[0] === '--version') process.exit(0)
 const patch = args.includes('--patch') ? JSON.parse(fs.readFileSync(args[args.indexOf('--patch') + 1], 'utf8')) : null
 const prompt = fs.readFileSync(0, 'utf8')
-fs.writeFileSync('call.json', JSON.stringify({ args, patch, prompt }))
+const { CODEX_WINDOWS_REGISTERED_CORE: core, NODE_OPTIONS: options } = process.env
+fs.writeFileSync('call.json', JSON.stringify({ args, patch, prompt, core, options }))
 console.error('diagnostic')
 console.log('APPROVED')
 process.exitCode = Number(process.env.FAKE_EXIT || 0)
 `, { mode: 0o755 })
   const bin = process.platform === 'win32' ? join(cwd, 'cli.cmd') : script
   if (process.platform === 'win32') writeFileSync(bin, `@"${process.execPath}" "${script}" %*\r\n`)
-  const env = { ...process.env, DSH_BIN: bin, CODEX_BIN: bin, OPENCODE_BIN: join(cwd, 'absent') }
+  const env = { ...process.env, DSH_BIN: bin, CODEX_BIN: bin, OPENCODE_BIN: join(cwd, 'absent'),
+    CODEX_WINDOWS_REGISTERED_CORE: '1', NODE_OPTIONS: '--no-warnings' }
   const agentFile = join(cwd, 'agent.md')
   writeFileSync(agentFile, '---\nmode: primary\n---\nFollow the plan.\n')
   const roles = roleSettings({ env: {}, user: { IMPLEMENTER: 'dsh:deepseek-flash#high', CODE_REVIEWER: 'codex:gpt-6.3-astra#high' } })
@@ -190,7 +234,11 @@ process.exitCode = Number(process.env.FAKE_EXIT || 0)
       assert.equal(result.error, null)
       assert.equal(result.output.trim(), 'APPROVED')
       assert.match(readFileSync(logFile, 'utf8'), /diagnostic/u)
-      const { args, patch, prompt } = JSON.parse(readFileSync(join(cwd, 'call.json'), 'utf8'))
+      const { args, patch, prompt, core, options } = JSON.parse(readFileSync(join(cwd, 'call.json'), 'utf8'))
+      const windows = process.platform === 'win32'
+      assert.equal(core, windows && role.provider === 'codex' ? undefined : '1')
+      assert.equal(options, windows && role.provider === 'dsh' ? '--no-warnings --experimental-test-isolation=none' : '--no-warnings')
+      assert.equal(prompt.includes('spawn EPERM'), windows && role.provider === 'dsh')
       assert.match(prompt, /Follow the plan\./u)
       assert.doesNotMatch(prompt, /mode: primary/u)
       assert.ok(prompt.endsWith('Use 100%\n"quoted" 中文'))

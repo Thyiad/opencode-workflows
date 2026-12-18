@@ -2,8 +2,9 @@ import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import test from 'node:test'
+import { repoRootOf } from '../src/config.mjs'
 import { parseArgs as parseRefineAndRun } from '../src/refine-and-run.mjs'
 import { blockingIssueIds, collectDecisions, externalPlanRevisePrompt, parseArgs as parseRefine, readRounds, refineCommand, refineExternal } from '../src/refine-plan.mjs'
 import { arbiterAgent, roleSettings } from '../src/role-runner.mjs'
@@ -272,7 +273,7 @@ test('refineExternal: rejected issues do not count for convergence, only accepte
     assert.match(review2.prompt, /is closed: do NOT raise it again/u)
     assert.match(arbiter2.prompt, /round-1-arbiter\.md` \(your ruling\)/u)
 
-    const runDir = join(repo, result.runDir)
+    const runDir = resolve(repoRootOf(), result.runDir)
     const rounds = readRounds(runDir, repo)
     assert.deepEqual(rounds.map(r => r.issues), [['R1-1'], ['R2-2'], []])
     assert.deepEqual(rounds.map(r => r.reviewVerdict), ['CHANGES_REQUESTED', 'CHANGES_REQUESTED', 'APPROVED'])
@@ -410,7 +411,7 @@ test('refineExternal: a ruling that contradicts itself is retried, then the roun
     })
     assert.deepEqual(labels, ['plan-reviewer', 'plan-arbiter', 'plan-arbiter'])
     assert.equal(result.result, 'unresolved')
-    const runDir = join(repo, result.runDir)
+    const runDir = resolve(repoRootOf(), result.runDir)
     assert.equal(existsSync(join(runDir, 'round-1-arbiter.md')), false)
     assert.ok(existsSync(join(runDir, 'round-1-arbiter-invalid.md')))
     assert.deepEqual(readRounds(runDir, repo).map(r => r.issues), [['R1-1']])

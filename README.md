@@ -257,6 +257,8 @@ CODE_REVIEWER=codex:gpt-6.3-astra#high
 - [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness/blob/master/docs/cli-help.zh.md) 通过 `dsh headless` 运行。上例使用官方 API，优先读取 Harness 已保存的 API Key，也支持 `DEEPSEEK_API_KEY`。模型和推理强度（`off/low/high/max`）通过单次运行的临时配置传入。macOS 在 PATH 中找不到 `dsh` 时会查找 `/Applications/DeepSeek Harness.app` 内置的 CLI。
 - [Codex CLI](https://developers.openai.com/codex/noninteractive/) 通过 `codex exec` 运行，沿用 CLI 登录。用 `codex login status` 检查登录方式。模型名直接写 `gpt-6.3-astra`，可选的 `#high` 会作为 `model_reasoning_effort` 传入。
 - 可通过环境变量 `DSH_BIN`、`CODEX_BIN` 指定命令路径。只写 `dsh` 或 `codex` 时使用对应 CLI 的默认模型。两者读取仓库 `.opencode/agents/*.md` 的指令正文，编写用 `workspace-write`，评审、仲裁和生成报告用 `read-only`，需要人工批准的操作不会自动放行。
+- 在 Windows 上，从 Codex 桌面端启动工作流时，独立的 `codex` 子进程会忽略桌面端的 `CODEX_WINDOWS_REGISTERED_CORE` 标记，避免执行命令时找不到桌面端的运行时服务。
+- Windows 版 DeepSeek Harness 的沙箱限制命名管道，可能导致 `node --test` 启动测试进程时出现 `spawn EPERM`。工作流仅为 `dsh` 子进程在 `NODE_OPTIONS` 中默认加上 `--experimental-test-isolation=none`，已有的隔离设置优先。建议每次只测一个文件，避免多个文件共享进程状态。测试本身启动的子进程仍受沙箱限制。`run-milestones` 最终验收仍用原环境执行计划中的全部命令。
 
 也可以继续使用 OpenCode 和 Antigravity CLI，或按角色混用各引擎。
 

@@ -21,7 +21,7 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { checkAgy, runAgy, validateAgyEffort } from './agy.mjs'
 import { formatDuration, killTree, MIN_OPENCODE_VERSION, opencodeVersionSupported, splitFrontmatter, windowsShellCommand } from './run-milestones.mjs'
@@ -227,10 +227,39 @@ export function checkOpenCodeBin({ env = process.env, platform = process.platfor
 function harnessBin(provider, env) {
   if (provider === 'codex') return env.CODEX_BIN || 'codex'
   if (env.DSH_BIN) return env.DSH_BIN
+  // With a quoted bare "dsh", cmd.exe can expand the launcher's %~dp0
+  // against the target repository instead of the DeepSeek installation.
+  if (process.platform === 'win32') {
+    for (const entry of (env.PATH ?? env.Path ?? '').split(delimiter)) {
+      const dir = entry.trim().replace(/^"(.*)"$/u, '$1')
+      if (!isAbsolute(dir)) continue
+      for (const file of ['dsh.exe', 'dsh.cmd']) {
+        const bin = join(dir, file)
+        if (existsSync(bin)) return bin
+      }
+    }
+  }
   const bundled = '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh'
   if (process.platform === 'darwin' && existsSync(bundled) &&
       !env.PATH?.split(delimiter).some(dir => existsSync(join(dir, 'dsh')))) return bundled
   return 'dsh'
+}
+
+// Only change the child environment. In particular, the runner must still
+// execute the plan's final acceptance commands with normal test isolation.
+export function harnessEnv(provider, env, platform = process.platform) {
+  if (platform !== 'win32') return env
+  if (provider === 'codex') {
+    // A standalone CLI cannot use the parent desktop app's provisioning service.
+    return Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== 'CODEX_WINDOWS_REGISTERED_CORE'))
+  }
+  if (provider !== 'dsh') return env
+  // The Windows dsh sandbox blocks the named pipes used by node --test
+  // to start a worker per file. The experimental spelling works on Node 24.
+  const key = Object.keys(env).find(name => name.toUpperCase() === 'NODE_OPTIONS') ?? 'NODE_OPTIONS'
+  const options = env[key] ?? ''
+  if (/(?:^|[\s"])--(?:experimental[-_])?test[-_]isolation(?:[=\s"]|$)/u.test(options)) return env
+  return { ...env, [key]: `${options} --experimental-test-isolation=none`.trim() }
 }
 
 function checkHarness(provider, env) {
@@ -238,7 +267,7 @@ function checkHarness(provider, env) {
   const windows = process.platform === 'win32'
   const args = ['--version']
   const result = spawnSync(windows ? windowsShellCommand(bin, args) : bin, windows ? [] : args, {
-    env, shell: windows, windowsHide: true, timeout: 30_000,
+    env: harnessEnv(provider, env), shell: windows, windowsHide: true, timeout: 30_000,
   })
   if (result.status !== 0) return `无法运行 ${bin} --version，请安装 ${provider === 'dsh' ? 'DeepSeek Harness' : 'Codex CLI'}，或用 ${provider.toUpperCase()}_BIN 指定路径。`
   return null
@@ -325,9 +354,10 @@ export function runOpenCodeTurn({ agentName, model, title, env = process.env, on
   return runCliTurn({ ...turn, provider: 'opencode', bin: env.OPENCODE_BIN || 'opencode', args, env, onChild })
 }
 
-async function runHarnessTurn({ role, readOnly, env, ...turn }) {
+async function runHarnessTurn({ role, readOnly, env: parentEnv, ...turn }) {
   const { provider, model, effort } = role
-  const bin = harnessBin(provider, env)
+  const bin = harnessBin(provider, parentEnv)
+  const env = harnessEnv(provider, parentEnv)
   const sandbox = readOnly ? 'read-only' : 'workspace-write'
   if (provider === 'codex') {
     const args = [
@@ -337,6 +367,15 @@ async function runHarnessTurn({ role, readOnly, env, ...turn }) {
       '-',
     ]
     return runCliTurn({ ...turn, provider, bin, args, env })
+  }
+
+  if (process.platform === 'win32') {
+    turn.prompt = [
+      'Windows DeepSeek sandbox: for focused Node tests, run one test file per `node --test` invocation. Files can share process state here.',
+      'If a test itself needs a blocked child process (spawn EPERM), report the exact command and the unverified checks. Keep the tests and final acceptance commands intact.',
+      '',
+      turn.prompt,
+    ].join('\n')
   }
 
   // Headless disables the desktop credential store by default. Let dsh read
