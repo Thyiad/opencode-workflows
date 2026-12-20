@@ -40,6 +40,23 @@ refine-plan --help
 
 这个包没有任何依赖，不需要 `npm install`。
 
+### qwhub 线上沙箱自动更新
+
+团队的 qwhub 每 5 分钟检查一次 **Gitea 上 `qw/opencode-workflows` 的 `master` 分支**。只要有新提交且能从已部署的版本快进，就会尝试更新到分支最新提交，哪怕只改了 README。仅推送到 GitHub、Gitee 或其他分支不会触发更新。
+
+- 有开发任务在排队、执行或发布，或正在上传快照、运行自检或测试模型时，本轮跳过，下一轮再检查。
+- 空闲时，qwhub 从该提交离线构建镜像，验证通过后再次确认空闲，短暂停止接单并切换沙箱。
+- 切换后检查健康状态并运行 8 项自检。验证失败时，脚本会在不打断任务的前提下尝试回退。
+
+**核对是否生效**时，管理员可在沙箱宿主机上运行以下命令。确认容器里的提交号与 Gitea 的 `master` 最新提交一致，且本次更新日志中有 8 项 `passed` 和 `Updated to`。
+
+```bash
+docker exec qwhub-sandbox cat /opt/opencode-workflows.ref
+journalctl -u qwhub-sandbox-workflows.service -n 30 --no-pager
+```
+
+自动更新只替换沙箱里的工作流包。本机的全局命令仍按上文更新。定时器的安装、暂停和故障处理见 qwhub 仓库的 `docs/deploy.md` 第 10.2.1 节。
+
 ## 让一个仓库接入
 
 **推荐：用 `opencode-workflows-init`。** 在目标仓库里执行：
